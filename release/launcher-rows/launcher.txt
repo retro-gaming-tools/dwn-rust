@@ -1,0 +1,13 @@
+tab: Main
+title: DISCWORLD NOIR
+tabs: Main, Graphics, Hotkeys, Advanced
+status: Found: 1.0 (EN, IT, ES), on disc
+theme: style=noir;background=0e121a;panel=1f1f16;selected=3a3a1a;border=c8b838;text=f6f2e6;value=fff1a8;good=a8ee6a;bad=ff7a66;dim=b4b4a0;warning=ffe070
+row: Choose folder... | 
+row: Choose a disc image or game file | 
+row: Add DRM-free program files | Choose folder...
+row: Add DRM-free program archive | Choose zip/rar...
+row: Start game | 
+row: Quit | 
+footer: Drop a disc image or folder here
+footer: Arrows/d-pad, Enter/A, Esc to quit

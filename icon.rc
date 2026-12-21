@@ -1,0 +1,28 @@
+1 ICON "icon.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,5,0,0
+PRODUCTVERSION 0,5,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "retro-gaming-tools"
+      VALUE "FileDescription", "Discworld Noir - Rust"
+      VALUE "ProductName", "Discworld Noir - Rust"
+      VALUE "FileVersion", "0.5-beta"
+      VALUE "ProductVersion", "0.5-beta"
+      VALUE "InternalName", "discworld-noir-rust"
+      VALUE "OriginalFilename", "discworld-noir-rust.exe"
+      VALUE "LegalCopyright", "Port: see LICENSE. Discworld Noir belongs to its rights holders; no game data is included."
+      VALUE "Comments", "https://github.com/retro-gaming-tools/dwn-rust"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

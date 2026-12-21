@@ -1,0 +1,50 @@
+{
+  "name": "discworld-noir",
+  "title": "Discworld Noir",
+  "needs": "Discworld Noir for Windows (1999, 3 CDs), an installed copy, with its program tin3_dxd.exe without SafeDisc protection, or with Loma's fixed dn.exe beside it",
+  "recompVersion": "0.5-beta",
+  "recompRepo": "retro-gaming-tools/dwn-rust",
+  "recompCommand": "C:\\GAME\\tin3_dxd.exe",
+  "recompRegistry": [
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Start Windowed=Yes",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\HD Path=C:\\GAME",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Install Path=C:\\GAME",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Sample Path=C:\\GAME\\cd1",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Special=NNT",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Minimum=49152",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Specify=Yes",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\No Sound=No",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Installed Files=314",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Install Type=Full",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Last Error=none",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Music Volume=70",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\SoundFX Volume=100",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Voice Volume=100",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Text Speed=0",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Gamma=0",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Subtitles=No",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Verbose=No",
+    "SOFTWARE\\Perfect Entertainment\\Discworld Noir\\Language=English"
+  ],
+  "recompCd": "DWN_ENG_1",
+  "recompFiles": {
+    "tin3_dxd.exe": "1cc182c659fc4cff37531f54e9500e8200e2e4d222e673151e172cf5336a9743",
+    "cw3220.dll": "c5b10d9baabb2db1ec0446118eb1b3dc2ca9fad3f8b99256e9c9806cf203268d"
+  },
+  "recompVersionNames": {
+    "tin3_dxd.exe": "1.0"
+  },
+  "launcherTheme": {
+    "style": "noir",
+    "background": "0e121a",
+    "panel": "1f1f16",
+    "selected": "3a3a1a",
+    "border": "c8b838",
+    "text": "f6f2e6",
+    "value": "fff1a8",
+    "good": "a8ee6a",
+    "bad": "ff7a66",
+    "dim": "b4b4a0",
+    "warning": "ffe070"
+  }
+}

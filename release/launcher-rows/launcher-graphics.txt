@@ -1,0 +1,9 @@
+tab: Graphics
+row: Display | < Window >
+row: VSync | < Off >
+row: Scaling | < Smooth >
+row: Vivid colours | < Off >
+row: Start game | 
+row: Quit | 
+footer: F6 colours, F8 scaling
+footer: Arrows/d-pad, Enter/A, Esc: back

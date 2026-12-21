@@ -1,0 +1,116 @@
+## Enhancements
+
+- **Native on Windows and Linux** (AppImage): no Wine, no compatibility settings, no SafeDisc driver. The original draws 16-bit pixels, which today's desktops show in false colours; the port draws them right.
+- **Controller support**: a full layout without set-up. The sticks move the pointer, and buttons open the bag, the notebook, the other inventories and the options, skip cut scenes and type a save's name ([controls](#controller)).
+- **Easy installation**: the port installs the game from a folder with the three disc images, or from the original CD-ROMs (or mounted images) put in one after another, or uses a game you have installed already.
+- **A launcher** in the look of the game (a brick wall, gas lamps and rain), which finds and checks your game files.
+- **A window or fullscreen**, switched with F11 while you play, and **VSync** on or off (F7).
+- **Scaling**: the game's 640 x 480 picture shown *smooth* (the default: as large as fits the screen), *sharp* (crisp pixels at any size) or *pixel-perfect* (whole-number steps, with bars round it), chosen on the launcher's *Graphics* tab or with F8 while you play.
+- **Vivid colours**: richer colours in three levels, *off*, *light* and *strong*. On the launcher's *Graphics* tab, or F6 while you play.
+- **A frame counter** (F10).
+- **Saves of the original** load, and the port's saves are the original's files.
+
+## The launcher
+
+![The launcher](release/launcher.png)
+
+The launcher opens before the game. Your choices are saved in `discworld-noir-rust.settings.ini` beside the program (beside the `.AppImage` file on Linux), and `--play` on the command line skips the launcher.
+
+The settings are on tabs along the top: **Main**, **Graphics**, **Hotkeys** and **Advanced**. Change tab with LB and RB on a controller, Q and E, or a click on the tab. Escape or B goes back to *Main*, and leaves the launcher from there. *Start game* and *Quit* stay at the bottom of every tab.
+
+**Main**
+
+- **Game files** (information only): where your copy of the game is, and which version was found, or what's missing.
+- **Choose folder...**: pick a folder in a dialog. You can also drop a folder or a disc image onto the window.
+- **Choose a disc image or game file**: pick any file of the game, or a disc image.
+- **Add DRM-free program files**: pick a folder with the game's program without SafeDisc (`tin3_dxd.exe`, and `cw3220.dll` if the game's folder lacks it). *DRM-free* here means a program that has no SafeDisc copy protection in it. It is checked, and kept in a `discworld-noir-rust-program` folder beside the program. Shows *Added* once kept.
+- **Add DRM-free program archive**: the same from a zip or rar file. A zip is read by the port itself; a rar needs `bsdtar`, `unrar` or 7-Zip on your computer.
+
+**Graphics**
+
+![The graphics tab](release/launcher-graphics.png)
+
+- **Display**: *Window* or *Fullscreen*.
+- **VSync**: *Off* by default; *On* shows each picture at the screen's refresh, so none is torn. The same as F7 in the game.
+- **Scaling**: how the picture fills the window, always in the shape of the game's picture (the 640 x 432 part it draws in), with bars where the window is another shape. *Smooth* (the default) blends the pixels into each other, which is soft at large sizes. *Sharp* keeps the inside of each pixel flat and blends only its edge: crisp at any size. *Pixel-perfect* uses whole-number steps (two times, three times ...) with no blending and black bars round the picture, so the picture is smaller than the window unless it fits a whole number of times; in a window smaller than the picture it is *Sharp*. The same as F8 in the game, which goes through the three in turn.
+- **Vivid colours**: *Off* by default. *Light* and *Strong* make the colours richer: each colour moves further from the grey of the same brightness (*Light*: 20% more colour; *Strong*: 40%), and the brightness of the picture stays as it was, so the game's dark scenes don't get darker. The game's night scenes are muted on purpose, so *Light* is the one to start with. The same as F6 in the game, which goes through the three in turn. It needs the graphics card's OpenGL.
+
+**Hotkeys**
+
+- Change the port's own keys (vivid colours, VSync, scaling, frame counter and fullscreen, listed by their default keys): choose a row, press the new key or controller button (B or Escape cancels); *Reset to defaults* brings back F6, F7, F8, F10 and F11.
+
+**Advanced**
+
+- **Skip launcher next time**: *On* starts the game straight away from then on. `--launcher` on the command line, or Shift held while the port starts, brings the launcher back.
+- **Files kept** (Linux only): *Beside program*, or *Home (XDG)* for settings, logs, unpacked discs and installs in your home folders. A change counts at once; files already there aren't moved.
+
+When something is wrong with the game files, the whole message is shown on a page of its own; *Start game* shows it again.
+
+The launcher works with the mouse, the keyboard (arrow keys to choose and change, Enter to confirm, Escape to go back or quit) and a controller (d-pad to choose and change, A to confirm, Start to start the game, B to go back or quit, LB and RB to change tab).
+
+In the game, **F11** switches between fullscreen and a window, **F10** shows or hides a frame counter, **F6** goes to the next level of vivid colours, **F7** turns VSync off and on, and **F8** goes to the next scaling (a short note on the picture says what was set, and the choice is kept for the next start). These belong to the port: the game never sees them. Move them on the launcher's *Hotkeys* tab if you need those keys. The game's own keys, from its manual: the arrow keys move the pointer, Space is a click, Return a double click and Ctrl a right click; F1 opens the options, F2 the bag, F3 the notebook and F4 the other inventories; in the notebook and the bag Page Up and Page Down scroll a page and Home and End go to the start and the end; Escape skips a cut scene or closes a window; Alt+X quits. A double click of the left mouse button works as Return does.
+
+## Supported versions
+
+The port needs *Discworld Noir* for Windows (Perfect Entertainment, 1999) and a copy of its program `tin3_dxd.exe` without SafeDisc protection, which the discs' own program isn't. The port runs the code of the program, so only these are taken:
+
+| Version | Program | SHA-256 (first 8 digits) | Where it comes from |
+|---|---|---|---|
+| 1.0 (English, Italian, Spanish) | `tin3_dxd.exe` and `cw3220.dll` | `1cc182c6` and `c5b10d9b` | The retail discs or an installed game for the data, with the program added by the launcher's *Add DRM-free program files* or *Add DRM-free program archive* |
+| 1.0, with a fixed program | `dn.exe` | `8632d8b2` | The same, with that program beside the game or added |
+
+The program the discs carry is a SafeDisc loader. The port doesn't take it and says so, naming the *Add DRM-free program files* row. Other languages (German) run on the same program, from the game's own language files: set the language in the game's Options, *Sound/Subtitles* menu.
+
+To see your file's value, open a terminal in the folder and run `sha256sum tin3_dxd.exe` (Linux), `Get-FileHash tin3_dxd.exe` (Windows PowerShell) or `certutil -hashfile tin3_dxd.exe SHA256` (Windows Command Prompt).
+
+Other releases of the program are refused with the reason. A file with the same code as the supported one and some other bytes different starts with a warning in the launcher: please report how it goes.
+
+## Starting
+
+In the launcher, pick your installed game's folder, any file in it, a disc image (`.iso`, `.bin` with `.cue`, or an Alcohol 120% `.mdf`), or a folder holding the three disc images, or drop it on the window. Then add the program without SafeDisc with *Add DRM-free program files* or *Add DRM-free program archive*, unless your game folder already has it.
+
+- **An installed game** runs where it is. A read-only folder (such as a mounted disc) is copied once into a `discworld-noir-rust-game` folder beside the program.
+- **A folder with the three disc images** is installed at *Start game* into `discworld-noir-rust-game` beside the program, as the game's own installer would (about 1.2 GB); the images are only read. A later start uses the installed copy.
+- **The original CD-ROMs, or mounted images, one after another**: put in or mount disc 1 and pick its drive (on Windows its drive letter, such as `D:\`). The launcher says *Found: 1.0, disc 1 of 3*. *Start game* copies disc 1, asks *Put disc 2 in a drive*, looks for it in every CD drive, and then does the same for disc 3. Escape stops it and keeps nothing. This is new: please tell us how it went, whether it worked or not and what the launcher said, in an issue with `discworld-noir-rust.log`.
+- **German**: the English install with the German files added (`german.idx`, `german.smp`, `german.txt`) shows the German texts and speech. A folder with images of the three German discs installs like the English one (images of the three discs as `.mdf` files were tried). The Compiware forum offers the German files as a patch: [Discworld Noir - German Patch](https://www.compiware-forum.de/downloads/file/962-discworld-noir-german-patch/).
+- **Saves** are in the game folder's `save` folder, as with the original, so saves of the original load too.
+
+## What works
+
+- A new game, walking, conversations, the notebook and the bag, cut scenes and the intro movie.
+- Speech, music and sound effects.
+- Saving and loading, and saves of the original.
+- Skipping the intro, cut scenes and conversations with Escape.
+- Installing from disc images and from a folder of them, and using an installed game.
+- Mouse, keyboard and controller.
+
+### Controller
+
+Any controller SDL knows works, without set-up. In play:
+
+| Control | Does |
+|---|---|
+| Left stick | Move the pointer |
+| Right stick | Move the pointer slowly, for small targets |
+| A, RT | Left click |
+| B, LT | Right click |
+| X | Return (the keyboard's double click) |
+| Y | Space (the keyboard's click) |
+| D-pad up, down | Page Up and Page Down while the bag or the notebook is open (they scroll a page); the Up and Down arrow keys otherwise |
+| D-pad left, right | Nothing |
+| Start | Escape: skip a cut scene or conversation, close a window |
+| Back | F1, the options and the save and load screens |
+| LB | F2, the bag with the items |
+| RB | F3, the notebook |
+| Left stick click | F4, the other inventories (when the game has one) |
+| Right stick click | Show or hide the frame counter |
+
+When the save screen's name field is open, A types the next number as the name (one more than the highest number-named save), and the next A confirms it; the triggers still click, so the tick and Cancel stay reachable. A name typed on a keyboard works as before.
+
+## Known limits
+
+- The game's program without SafeDisc has to come from you (see *Supported versions*): the port doesn't take, unpack or remove the protection.
+- There is no anti-aliasing: the game draws its pictures on the processor at 640 x 480, so there are no 3D edges for the graphics card to smooth.
+- The controller has no buttons for the Home and End keys of the notebook and the bag (to go to the start and the end); the keyboard has them. The d-pad's up and down do the Page Up and Page Down scrolling.
+
+If something doesn't work, please open an issue and attach `discworld-noir-rust.log`, which is beside the program (beside the `.AppImage` file on Linux; under `~/.local/share` with *Files kept* on *Home (XDG)*). After starting again, it's `discworld-noir-rust-previous.log`.
