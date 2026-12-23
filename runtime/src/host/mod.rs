@@ -5,6 +5,7 @@ pub mod bitmap_font;
 pub mod ddraw;
 pub mod dinput;
 pub mod disc;
+mod fsr;
 pub mod gamepad;
 mod gl;
 pub mod glide;
@@ -234,6 +235,22 @@ impl std::io::Seek for FileData {
     }
 }
 
+/// One of the game's last file reads or seeks, for the log when a request goes wrong:
+/// a refused allocation is most often a count read from the wrong place in a file.
+#[derive(Clone, Copy)]
+pub struct FileStep {
+    pub seek: bool,
+    pub handle: u32,
+    /// Where the read started, or where the seek went.
+    pub position: u64,
+    /// Bytes asked for, and bytes that came (a seek: 0 and 0).
+    pub asked: u32,
+    pub came: u32,
+}
+
+/// How many of the last file steps are kept.
+const FILE_TRAIL: usize = 12;
+
 pub struct Search {
     /// Name, whether a directory, size, and the creation, last access and last write times
     /// as FILETIMEs.
@@ -243,6 +260,8 @@ pub struct Search {
 
 const HEAP_START: u32 = 0x2000_0000;
 const VIRTUAL_START: u32 = 0x6000_0000;
+/// Where `VirtualAlloc`'s memory ends: the first thread's stack lies above it.
+const VIRTUAL_END: u32 = 0x6f00_0000;
 /// How many freed heap blocks wait before they're handed out again.
 const HEAP_QUARANTINE: usize = 4096;
 /// Freed blocks of this size and up (samples) wait in a queue of their own...
@@ -278,6 +297,8 @@ pub struct State {
     pub virtual_next: u32,
     pub tls: Vec<u32>,
     pub files: HashMap<u32, OpenFile>,
+    /// The last FILE_TRAIL reads and seeks, oldest first.
+    pub file_trail: std::collections::VecDeque<FileStep>,
     pub searches: HashMap<u32, Search>,
     pub next_handle: u32,
     pub command_line: u32,
@@ -292,9 +313,13 @@ pub struct State {
     /// Windows send the double click messages, in place of the second quick press.
     pub double_clicks: bool,
     pub messages: VecDeque<(u32, u32, u32)>,
+    /// When the player closed the window: the game was told and is ending.
+    pub closing: Option<std::time::Instant>,
     pub pointer: (u32, u32),
     /// The real mouse's buttons and wheel, also without a window, for scripts.
     pub mouse: video::Mouse,
+    /// The left Alt key, for the messages Windows sends with it.
+    pub alt: video::AltKey,
     pub pad: gamepad::Pad,
     /// The clock's last value, and how many reads in a row have returned it.
     pub clock_reads: (u32, u32),
@@ -355,6 +380,7 @@ impl State {
             virtual_next: VIRTUAL_START,
             tls: Vec::new(),
             files: HashMap::new(),
+            file_trail: std::collections::VecDeque::with_capacity(FILE_TRAIL),
             searches: HashMap::new(),
             next_handle: 0x100,
             command_line: 0,
@@ -367,8 +393,10 @@ impl State {
             window_procedure: 0,
             double_clicks: false,
             messages: VecDeque::new(),
+            closing: None,
             pointer: (320, 240),
             mouse: video::Mouse::default(),
+            alt: video::AltKey::default(),
             pad: gamepad::Pad::default(),
             clock_reads: (0, 0),
             display: (640, 480),
@@ -519,7 +547,14 @@ impl Cpu {
     /// reused only for that size: in Drakan's copy, after many level loads 78 of 128 MiB
     /// were freed blocks of the wrong sizes, and the heap filled anyway.
     pub fn allocate(&mut self, size: u32) -> u32 {
-        let rounded = (size.max(1) + 15) & !15;
+        // A size near 4 GiB wrapped when rounded: the heap handed out a block for 0 bytes,
+        // and GlobalAlloc zeroed the size asked for, past the end of guest memory over the
+        // runtime's own data (Drakan, a garbage count while loading, 2026-11-30 to 12-12).
+        // Windows fails such a request, and so does this heap: 0, logged.
+        let Some(rounded) = size.max(1).checked_add(15).map(|size| size & !15).filter(|&rounded| rounded < VIRTUAL_START - HEAP_START) else {
+            self.refuse(size);
+            return 0;
+        };
         let block = match self.host.free_by_size.range((rounded, 0)..).next().copied() {
             Some((free, block)) => {
                 self.take_free(block, free);
@@ -541,6 +576,47 @@ impl Cpu {
         self.w32(block - 12, size);
         self.w32(block - 8, BLOCK_IN_USE);
         block
+    }
+
+    /// Whole 64 KiB of fresh address space, for `VirtualAlloc` with no address wished for.
+    /// 0, logged, when there isn't that much: a size near 4 GiB wrapped the next free
+    /// address, so later requests got memory already handed out.
+    pub fn allocate_virtual(&mut self, size: u32) -> u32 {
+        let at = self.host.virtual_next;
+        let Some(next) = at.checked_add(size).and_then(|end| end.checked_add(0xffff)).map(|end| end & !0xffff).filter(|&next| next <= VIRTUAL_END) else {
+            self.refuse(size);
+            return 0;
+        };
+        self.host.virtual_next = next;
+        at
+    }
+
+    /// Notes a file read or seek for `refuse`'s log line.
+    pub fn note_file_step(&mut self, step: FileStep) {
+        let trail = &mut self.host.file_trail;
+        if trail.len() == FILE_TRAIL {
+            trail.pop_front();
+        }
+        trail.push_back(step);
+    }
+
+    /// A request the heap can't meet: logged with where the game asked from, and the
+    /// game's last file reads, since a bad size is most often a count read from the
+    /// wrong place.
+    fn refuse(&mut self, size: u32) {
+        let caller = self.r32(self.esp);
+        let steps: Vec<String> = self.host.file_trail.iter().map(|step| {
+            let name = self.host.files.get(&step.handle).and_then(|open| open.path.file_name()).map_or("(closed)".into(), |name| name.to_string_lossy());
+            if step.seek {
+                format!("seek {name} to {:#x}", step.position)
+            } else {
+                format!("read {name} at {:#x}: {} of {} bytes", step.position, step.came, step.asked)
+            }
+        }).collect();
+        let line = format!("heap: refused {size} bytes ({size:#x}), asked from {caller:#x}; last file steps: {}", steps.join("; "));
+        // Also on stderr: the checks' runs have no log file.
+        eprintln!("{line}");
+        crate::runlog::line(&line);
     }
 
     /// A new block at the top of the heap.
@@ -693,6 +769,34 @@ pub fn find(dll: &str, name: &str) -> Option<GuestFn> {
 #[cfg(test)]
 mod tests {
     use super::HEAP_QUARANTINE;
+
+    /// Drakan read a garbage count while loading and asked for nearly 4 GiB: rounded up, the
+    /// size wrapped to 0, the heap handed out a block, and GlobalAlloc zeroed 4 GiB from it,
+    /// over the runtime's own memory. Such a request fails now, and the heap goes on.
+    #[test]
+    fn a_request_too_big_for_the_heap_fails_and_changes_nothing() {
+        let mut cpu = test_cpu();
+        let before = cpu.allocate(16);
+        let top = cpu.host.heap_next;
+        for size in [u32::MAX, 0xffff_fff8, 0xffff_fff1, super::VIRTUAL_START - super::HEAP_START] {
+            assert_eq!(cpu.allocate(size), 0, "{size:#x}");
+        }
+        assert_eq!(cpu.host.heap_next, top);
+        let after = cpu.allocate(16);
+        assert!(after > before && after != 0);
+    }
+
+    /// The same for VirtualAlloc, whose next address wrapped: the request after a huge one
+    /// got memory the game already had.
+    #[test]
+    fn a_virtual_request_too_big_fails_and_the_next_one_is_new_memory() {
+        let mut cpu = test_cpu();
+        let first = cpu.allocate_virtual(0x1_2345);
+        for size in [u32::MAX, 0xa000_0000, super::VIRTUAL_END - super::VIRTUAL_START] {
+            assert_eq!(cpu.allocate_virtual(size), 0, "{size:#x}");
+        }
+        assert_eq!(cpu.allocate_virtual(0x1000), first + 0x2_0000);
+    }
     use crate::cpu::test_cpu;
 
     #[test]

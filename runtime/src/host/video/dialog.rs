@@ -363,8 +363,9 @@ pub(super) fn show_once(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &
     }
     video.present_gl(Picture::Last, true);
     video.shown_frame = None;
-    // The game draws over it at once, so the picture is taken here.
-    if let Some((width, height, pixels)) = video.window_picture() {
+    // The game draws over it at once, so the picture is taken here. Only with OpenGL: SDL
+    // would draw the game's picture again without the question.
+    if let Some((width, height, pixels)) = video.gl.is_some().then(|| video.window_picture()).flatten() {
         let path = format!("{}/question.png", cpu.host.script.output);
         crate::host::script::write_png(&path, width, height, &pixels);
         println!("question saved as question.png");

@@ -2,7 +2,7 @@
 //!
 //! `RECOMP_SCRIPT` holds steps separated by spaces: `wait:SECONDS`, `shot:NAME`
 //! (written to `RECOMP_OUT`), `move:X,Y`, `click:X,Y`, `key:CODE` (a virtual
-//! key), `keydown:CODE` and `keyup:CODE` (a key held between them), `mousedown:N`, `mouseup:N`, `mousemove:DX,DY` and `wheel:NOTCHES`
+//! key), `alt:KEY` (Alt with `x`, `f4`, `enter` or another key), `keydown:CODE` and `keyup:CODE` (a key held between them), `mousedown:N`, `mouseup:N`, `mousemove:DX,DY` and `wheel:NOTCHES`
 //! (real mouse events), `type:TEXT` (characters, as typed), `keyboard:TEXT` (as a
 //! US keyboard types it, Shift and all; `~` is a space), `fps` (the
 //! frame rate since the last `fps`), `stick:X,Y` (the left stick, from -1 to 1),
@@ -10,7 +10,9 @@
 //! `trigger:lt` (a trigger pressed and released), `peek:ADDRESS` (prints the
 //! 32-bit value there, in hex), `poke:ADDRESS,VALUE` (writes one, both in hex), `answer:yes` or `answer:no` (how questions a
 //! mod asks are answered, since there's no window to click), `sound-record:NAME`
-//! (the mix from now on, to NAME.wav) and `quit`.
+//! (the mix from now on, to NAME.wav), `disk-full:BYTES` (the disk takes only that many
+//! more bytes from the game, decimal), `close` (the window's cross), `ends:SECONDS` (the
+//! last step: the game has to end by itself within that time) and `quit`.
 //! With a display, as under `RECOMP_DISPLAY=1`, `stats` shows or hides the
 //! frame counter, and `window:NAME` saves what the window shows, with the
 //! counter or a mod's question over the picture, where `shot` saves the
@@ -35,8 +37,12 @@ pub struct Script {
     pub fps_mark: (u64, Instant),
     /// What `host::ask` answers with no window: yes unless `answer:no` said otherwise.
     pub answer: bool,
+    /// How many bytes the game can still write, once `disk-full:` has said so.
+    pub disk_room: Option<usize>,
     /// Whether the run has a script at all.
     pub scripted: bool,
+    /// After an `ends` step: by when the game must have ended by itself.
+    pub ends_by: Option<Instant>,
 }
 
 impl Script {
@@ -48,7 +54,9 @@ impl Script {
             output: std::env::var("RECOMP_OUT").unwrap_or_else(|_| ".".to_string()),
             fps_mark: (0, Instant::now()),
             answer: true,
+            disk_room: None,
             scripted: !text.trim().is_empty(),
+            ends_by: None,
         }
     }
 }
@@ -182,8 +190,19 @@ pub(crate) fn write_png(path: &str, width: u32, height: u32, pixels: &[u8]) {
     }
 }
 
+/// The game ended by itself: the run is complete if an `ends` step waited for it.
+pub fn game_ended(cpu: &Cpu) {
+    if cpu.host.script.ends_by.is_some() {
+        println!("the script ended the run: the game ended by itself");
+    }
+}
+
 /// Runs every step that's due. Called each time the game looks for messages.
 pub fn advance(cpu: &mut Cpu) {
+    if cpu.host.script.ends_by.is_some_and(|by| Instant::now() >= by) {
+        println!("expect failed: the game still runs");
+        std::process::exit(3);
+    }
     while Instant::now() >= cpu.host.script.next_step {
         let Some(step) = cpu.host.script.steps.pop_front() else { return };
         let (name, value) = step.split_once(':').unwrap_or((&step, ""));
@@ -211,7 +230,7 @@ pub fn advance(cpu: &mut Cpu) {
                     println!("window saved as {value}.png");
                     remember(value, width, height, &pixels);
                 }
-                None => println!("no window drawn with OpenGL for {value}"),
+                None => println!("no window for {value}"),
             },
             // `window-changed:NAME,PERCENT` and `window-same:NAME`: end the run with an error
             // unless at least PERCENT of the window's pixels differ from the `window:NAME` taken
@@ -427,6 +446,14 @@ pub fn advance(cpu: &mut Cpu) {
                 }
             }
             "answer" => cpu.host.script.answer = value != "no",
+            "disk-full" => cpu.host.script.disk_room = Some(value.parse().unwrap_or(0)),
+            "alt" => crate::host::video::script_alt(cpu, value),
+            "close" => crate::host::video::close_window(cpu),
+            // Whatever follows, such as the `quit` a check adds, would end the run itself.
+            "ends" => {
+                cpu.host.script.steps.clear();
+                cpu.host.script.ends_by = Some(Instant::now() + Duration::from_secs_f64(value.parse().unwrap_or(10.0)));
+            }
             "quit" => {
                 println!("the script ended the run");
                 std::process::exit(0);

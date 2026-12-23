@@ -37,7 +37,7 @@ pub fn f_00458700(cpu: &mut Cpu) {
   { let v: u32 = 0x1u32; cpu.esi = v; }
   { let v: u32 = cpu.esi.wrapping_add(cpu.ecx); cpu.esi = v; }
   { let v: u32 = cpu.esi; cpu.w32(0xa8u32.wrapping_add(cpu.ebx), v); }
-  { let v: u8 = cpu.r8(0x0u32.wrapping_add(cpu.edx).wrapping_add(cpu.ecx.wrapping_mul(1))); cpu.eax = (cpu.eax & 0xffffff00) | v as u32; }
+  { let v: u8 = cpu.r8(0x0u32.wrapping_add(cpu.edx).wrapping_add(cpu.ecx.wrapping_mul(1))); Cpu::set_low8(&mut cpu.eax, v); }
   { cpu.sub32(cpu.eax, 0x2du32); }
   if (!cpu.cf && !cpu.zf) { pc = 0x4581ac; continue; }
   pc = 0x457a60; continue;
@@ -227,7 +227,7 @@ pub fn f_00458735(cpu: &mut Cpu) {
   { let v: u32 = 0x1u32; cpu.esi = v; }
   { let v: u32 = cpu.esi.wrapping_add(cpu.ecx); cpu.esi = v; }
   { let v: u32 = cpu.esi; cpu.w32(0xa8u32.wrapping_add(cpu.ebx), v); }
-  { let v: u8 = cpu.r8(0x0u32.wrapping_add(cpu.edx).wrapping_add(cpu.ecx.wrapping_mul(1))); cpu.eax = (cpu.eax & 0xffffff00) | v as u32; }
+  { let v: u8 = cpu.r8(0x0u32.wrapping_add(cpu.edx).wrapping_add(cpu.ecx.wrapping_mul(1))); Cpu::set_low8(&mut cpu.eax, v); }
   { cpu.sub32(cpu.eax, 0x2du32); }
   if (!cpu.cf && !cpu.zf) { pc = 0x4581ac; continue; }
   pc = 0x457a60; continue;
@@ -581,7 +581,7 @@ pub fn f_004591e2(cpu: &mut Cpu) {
   pc = 0x459299; continue;
  }
  0x459299 => {
-  { let v: u8 = 0x1u8; cpu.eax = (cpu.eax & 0xffffff00) | v as u32; }
+  { let v: u8 = 0x1u8; Cpu::set_low8(&mut cpu.eax, v); }
   { let v: u8 = (cpu.eax as u8); cpu.w8(0xffffffd4u32.wrapping_add(cpu.ebp), v); }
   pc = 0x45929e; continue;
  }
@@ -611,12 +611,12 @@ pub fn f_004591e2(cpu: &mut Cpu) {
   pc = 0x4592c2; continue;
  }
  0x4592c2 => {
-  { let v: u8 = 0x1u8; cpu.eax = (cpu.eax & 0xffffff00) | v as u32; }
+  { let v: u8 = 0x1u8; Cpu::set_low8(&mut cpu.eax, v); }
   { let v: u8 = (cpu.eax as u8); cpu.w8(0xffffffd4u32.wrapping_add(cpu.ebp), v); }
   pc = 0x4592c7; continue;
  }
  0x4592c7 => {
-  { let v: u8 = cpu.r8(0xffffffd4u32.wrapping_add(cpu.ebp)); cpu.eax = (cpu.eax & 0xffffff00) | v as u32; }
+  { let v: u8 = cpu.r8(0xffffffd4u32.wrapping_add(cpu.ebp)); Cpu::set_low8(&mut cpu.eax, v); }
   { cpu.and8((cpu.eax as u8), (cpu.eax as u8)); }
   if !cpu.zf { pc = 0x4592e6; continue; }
   pc = 0x4592ce; continue;

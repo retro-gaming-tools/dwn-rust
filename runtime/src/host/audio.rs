@@ -229,12 +229,11 @@ fn open_stream(audio: &mut Audio) {
 }
 
 fn create_buffer(cpu: &mut Cpu) -> u32 {
+    const DSERR_OUTOFMEMORY: u32 = 0x8007_000e;
     let (description, out) = (cpu.arg(1), cpu.arg(2));
     let flags = cpu.r32(description + 4);
     let size = cpu.r32(description + 8);
     let format = cpu.r32(description + 16);
-    let vtable = cpu.host.audio.buffer_vtable;
-    let at = ddraw::object(cpu, vtable);
     let (channels, rate, bits) = if format != 0 {
         (cpu.r16(format + 2) as u32, cpu.r32(format + 4), cpu.r16(format + 14) as u32)
     } else {
@@ -243,7 +242,11 @@ fn create_buffer(cpu: &mut Cpu) -> u32 {
     let data = if flags & BUFFER_PRIMARY != 0 { 0 } else { cpu.allocate(size.max(1)) };
     if data != 0 {
         cpu.fill(data, size, 0);
+    } else if flags & BUFFER_PRIMARY == 0 {
+        return DSERR_OUTOFMEMORY;
     }
+    let vtable = cpu.host.audio.buffer_vtable;
+    let at = ddraw::object(cpu, vtable);
     *buffer_mut(cpu, at) = Buffer { data, size, channels, bits, frequency: rate as f64, references: 1, ..Buffer::default() };
     cpu.w32(out, at);
     DS_OK

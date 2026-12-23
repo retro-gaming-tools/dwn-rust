@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6-beta (2026-12-23)
+
+- A new scaling, *Enhanced*, with clearer text and outlines (AMD's FidelityFX Super Resolution 1). It is the default now. If you played 0.5-beta, your saved choice stays, usually *Smooth*: change *Scaling* on the launcher's *Graphics* tab, or press F8 in the game.
+- *Gamma Correction* is in the game's options now and makes the picture brighter.
+- The arrow keys move the pointer, as the game's manual says.
+- Alt+X asks whether to quit, Alt+F4 quits at once, and Alt+Enter switches between fullscreen and a window.
+- *Restart Game* and then *New Game* works after loading a save from disc 2; the game ended there with "Cannot find the file alfredo.scn!".
+- Options changed in the game are kept when you close the window.
+- When a save can't be written, for example because the disk is full, a note in the game says so.
+- The game's own error messages are in `discworld-noir-rust.log`, and on Linux a crash leaves a report there too, which helps when you open an issue.
+
 ## 0.5-beta (2026-12-21)
 
 The first public release.

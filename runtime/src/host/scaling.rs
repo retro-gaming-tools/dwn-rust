@@ -12,8 +12,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// The window's use of the picture, as the launcher's row names them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
-    /// As large as fits with the shape kept, the pixels blended into each other (the first
-    /// versions' only way).
+    /// As large as fits with the shape kept, by an upscaler that follows the picture's edges and
+    /// then sharpens (`fsr.rs`): crisp text and outlines. Only with OpenGL, else as Smooth.
+    Enhanced,
+    /// As large as fits, the pixels blended into each other (the first versions' only way).
     Smooth,
     /// As large as fits, the inside of each pixel kept flat and only its edge blended: crisp
     /// at a size that isn't a whole number of times the picture's.
@@ -23,13 +25,13 @@ pub enum Mode {
 }
 
 /// The modes in the order the row and the hotkey step through them, the default first.
-pub const MODES: [Mode; 3] = [Mode::Smooth, Mode::Sharp, Mode::Pixel];
+pub const MODES: [Mode; 4] = [Mode::Enhanced, Mode::Smooth, Mode::Sharp, Mode::Pixel];
 
-/// What the port showed before these modes: as large as fits the screen with the shape kept (user,
-/// 2026-12-19: Pixel-perfect "is not full screen. we had fullscreen in correct aspect-ratio before
-/// ... that should be the default"; Pixel-perfect was the default for a few builds, on the
-/// reasoning that it is the original's one-for-one look).
-pub const DEFAULT: Mode = Mode::Smooth;
+/// User, 2026-12-23: "enhanced upscaling looks fine. make it the default". Smooth was it before.
+/// Whatever it is, it fills the screen with the shape kept (user, 2026-12-19: Pixel-perfect "is
+/// not full screen. we had fullscreen in correct aspect-ratio before ... that should be the
+/// default"). A settings file that names a mode keeps it.
+pub const DEFAULT: Mode = Mode::Enhanced;
 
 /// What the shader does between two pixels (`u_filter` in `present.rs`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,6 +39,8 @@ pub enum Filter {
     Blend = 0,
     Flat = 1,
     Nearest = 2,
+    /// `fsr.rs`; that shader isn't `present.rs`'s, which blends for this value.
+    Edges = 3,
 }
 
 impl Mode {
@@ -44,6 +48,7 @@ impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Mode::Smooth => "smooth",
+            Mode::Enhanced => "enhanced",
             Mode::Sharp => "sharp",
             Mode::Pixel => "pixel",
         }
@@ -53,6 +58,7 @@ impl Mode {
     pub fn label(self) -> &'static str {
         match self {
             Mode::Smooth => "Smooth",
+            Mode::Enhanced => "Enhanced",
             Mode::Sharp => "Sharp",
             Mode::Pixel => "Pixel-perfect",
         }
@@ -174,7 +180,7 @@ pub fn area(mode: Mode, window: (i32, i32), shape: (i32, i32)) -> (i32, i32, i32
             // A window smaller than the picture: no whole number fits, so it's as large as fits.
             None => super::gl::letterbox(window, shape),
         },
-        Mode::Smooth | Mode::Sharp => super::gl::letterbox(window, shape),
+        Mode::Smooth | Mode::Enhanced | Mode::Sharp => super::gl::letterbox(window, shape),
     }
 }
 
@@ -188,6 +194,9 @@ pub fn whole_times(window: (i32, i32), shape: (i32, i32)) -> Option<i32> {
 pub fn filter(mode: Mode, window: (i32, i32), shape: (i32, i32)) -> Filter {
     match mode {
         Mode::Smooth => Filter::Blend,
+        // It only makes pictures larger.
+        Mode::Enhanced if whole_times(window, shape).is_some() => Filter::Edges,
+        Mode::Enhanced => Filter::Blend,
         Mode::Sharp => Filter::Flat,
         Mode::Pixel if whole_times(window, shape).is_some() => Filter::Nearest,
         Mode::Pixel => Filter::Flat,
@@ -214,11 +223,12 @@ mod tests {
 
     #[test]
     fn the_row_steps_round_in_both_directions() {
-        assert_eq!(Mode::Smooth.after(0), Mode::Sharp);
+        assert_eq!(Mode::Enhanced.after(0), Mode::Smooth);
+        assert_eq!(Mode::Enhanced.after(1), Mode::Smooth);
         assert_eq!(Mode::Smooth.after(1), Mode::Sharp);
         assert_eq!(Mode::Sharp.after(1), Mode::Pixel);
-        assert_eq!(Mode::Pixel.after(1), Mode::Smooth);
-        assert_eq!(Mode::Smooth.after(-1), Mode::Pixel);
+        assert_eq!(Mode::Pixel.after(1), Mode::Enhanced);
+        assert_eq!(Mode::Enhanced.after(-1), Mode::Pixel);
         let mut mode = Mode::Smooth;
         for _ in 0..MODES.len() {
             mode = mode.after(1);
@@ -227,10 +237,10 @@ mod tests {
     }
 
     #[test]
-    fn the_full_screen_smooth_mode_is_the_default_and_the_first_of_the_row() {
-        // What the port showed before the modes: the largest picture that fits, shape kept; the
-        // static starts at index 0.
-        assert_eq!(DEFAULT, Mode::Smooth);
+    fn the_enhanced_mode_is_the_default_and_the_first_of_the_row() {
+        // The largest picture that fits, shape kept; the static starts at index 0.
+        assert_eq!(DEFAULT, Mode::Enhanced);
+        assert_eq!(area(DEFAULT, (1920, 1080), SHAPE), (160, 0, 1600, 1080));
         assert_eq!(MODES[0], DEFAULT);
         assert_eq!(MODES.iter().filter(|mode| **mode == DEFAULT).count(), 1);
         assert_eq!(Mode::from_name(DEFAULT.name()), Some(DEFAULT));
@@ -238,7 +248,7 @@ mod tests {
 
     #[test]
     fn smooth_and_sharp_fill_the_shape_and_never_stretch_it() {
-        for mode in [Mode::Smooth, Mode::Sharp] {
+        for mode in [Mode::Smooth, Mode::Enhanced, Mode::Sharp] {
             assert_eq!(area(mode, (1920, 1080), SHAPE), (160, 0, 1600, 1080));
             assert_eq!(area(mode, (1280, 864), SHAPE), (0, 0, 1280, 864));
         }
@@ -253,7 +263,7 @@ mod tests {
         // Earlier builds of this branch offered it; a settings file that names it is ignored.
         assert_eq!(Mode::from_name("fill"), None);
         assert_eq!(Mode::from_name("Fill window"), None);
-        assert_eq!(MODES.len(), 3);
+        assert_eq!(MODES.len(), 4);
     }
 
     #[test]
@@ -282,6 +292,10 @@ mod tests {
     fn each_mode_has_its_filter() {
         assert_eq!(filter(Mode::Smooth, (1920, 1080), SHAPE), Filter::Blend);
         assert_eq!(filter(Mode::Sharp, (1920, 1080), SHAPE), Filter::Flat);
+        assert_eq!(filter(Mode::Enhanced, (1920, 1080), SHAPE), Filter::Edges);
+        assert_eq!(filter(Mode::Enhanced, (640, 432), SHAPE), Filter::Edges);
+        // An upscaler has nothing to do in a window smaller than the picture.
+        assert_eq!(filter(Mode::Enhanced, (600, 400), SHAPE), Filter::Blend);
     }
 
     #[test]

@@ -971,6 +971,13 @@ fn start(game: &'static Game, folder: String, switches: Vec<bool>, mods: Vec<usi
         hits: HashMap::new(),
         error_function: None,
     };
+    crate::sys::protect_null_page(cpu.memory);
+    println!(
+        "memory: guest {:p} to {:p}, the game thread's host heap at {:p}",
+        cpu.memory,
+        cpu.memory.wrapping_add(1 << 32),
+        &*cpu.host as *const host::State
+    );
     let errors = cpu.host.script.steps.front().and_then(|step| step.strip_prefix("errors:").map(str::to_string));
     if let Some(address) = errors {
         cpu.host.script.steps.pop_front();
@@ -1171,7 +1178,7 @@ pub fn anisotropy_step(wanted: u32) -> u32 {
     [16, 8, 4, 2].into_iter().find(|&step| wanted >= step).unwrap_or(1)
 }
 
-/// Reads `[folder] [--scale=N] [--fullscreen] [--vsync=on|off] [--scaling=smooth|sharp|pixel] [--vivid=off|light|strong]
+/// Reads `[folder] [--scale=N] [--fullscreen] [--vsync=on|off] [--scaling=enhanced|smooth|sharp|pixel] [--vivid=off|light|strong]
 /// [--drawing=processor|card] [--renderer=NAME] [--language=NAME]
 /// [--mod-off=NAME] [--mod-on=NAME] [--mod=NAME:VALUE] [--play] [game switches]`. `--mod-off` picks a row's
 /// first value and `--mod-on` its second; `--mod=` takes a value's name or number.
@@ -1334,7 +1341,7 @@ pub fn run(game: &'static Game) {
     if let Err(error) = make_save_folder(std::path::Path::new(&folder)) {
         crate::runlog::line(&format!("couldn't make the save folder in {folder}: {error}"));
     }
-    let thread = std::thread::Builder::new().stack_size(HOST_STACK).spawn(move || start(game, folder, switches, mods, command));
+    let thread = std::thread::Builder::new().name("game".into()).stack_size(HOST_STACK).spawn(move || start(game, folder, switches, mods, command));
     if thread.expect("couldn't start the game's thread").join().is_err() {
         std::process::exit(1);
     }

@@ -57,6 +57,13 @@ pub struct Draw {
     pub shown_palette: u32,
     /// An 8-bit frame turned into 16-bit pixels for the window.
     pub converted: Vec<u16>,
+    /// The table of the primary surface's gamma control.
+    pub gamma_vtable: u32,
+    /// The gamma ramp the game set: 256 values each for red, green and blue, 0 to 65535.
+    /// None for the even ramp, which changes nothing.
+    pub gamma: Option<Vec<u16>>,
+    /// The frame with that ramp applied, as 0xRRGGBB and as 16-bit pixels.
+    pub bright: Vec<u32>,
     /// A picture the game drew on its window with GDI, as 16-bit pixels of the
     /// game's screen size. It is what the window shows until the next Flip.
     pub window_picture: Option<Vec<u16>>,
@@ -80,6 +87,9 @@ impl Default for Draw {
             shown_palette: 0,
             converted: Vec::new(),
             window_picture: None,
+            gamma_vtable: 0,
+            gamma: None,
+            bright: Vec::new(),
         }
     }
 }
@@ -115,6 +125,89 @@ fn query_interface(cpu: &mut Cpu) -> u32 {
     let (this, out) = (cpu.arg(0), cpu.arg(2));
     cpu.w32(out, this);
     DD_OK
+}
+
+/// A surface's QueryInterface. The gamma control is an object of its own; any other
+/// interface is the surface itself.
+fn query_surface(cpu: &mut Cpu) -> u32 {
+    /// The first part of IID_IDirectDrawGammaControl, {69C11C3E-B46B-11D1-AD7A-00C04FC29B4E}.
+    const IID_GAMMA_CONTROL: u32 = 0x69c1_1c3e;
+    let (id, out) = (cpu.arg(1), cpu.arg(2));
+    if id == 0 || cpu.r32(id) != IID_GAMMA_CONTROL {
+        return query_interface(cpu);
+    }
+    let vtable = cpu.host.draw.gamma_vtable;
+    let control = object(cpu, vtable);
+    cpu.w32(out, control);
+    DD_OK
+}
+
+/// How many values a gamma ramp has: 256 for each colour.
+const RAMP: u32 = 3 * 256;
+
+/// The ramp that changes nothing, as Windows starts with.
+fn even_ramp() -> Vec<u16> {
+    (0..RAMP).map(|index| ((index % 256) * 257) as u16).collect()
+}
+
+/// Whether a ramp leaves every colour as it is. Only its high bytes reach the screen.
+fn changes_nothing(ramp: &[u16]) -> bool {
+    ramp.iter().enumerate().all(|(index, value)| (value >> 8) as usize == index % 256)
+}
+
+/// A colour as the ramp shows it.
+fn through_ramp(ramp: &[u16], color: [u8; 3]) -> [u8; 3] {
+    std::array::from_fn(|channel| (ramp[channel * 256 + color[channel] as usize] >> 8) as u8)
+}
+
+fn rgb_of_565(value: u16) -> [u8; 3] {
+    let value = value as u32;
+    [((value >> 11) * 255 / 31) as u8, ((value >> 5 & 63) * 255 / 63) as u8, ((value & 31) * 255 / 31) as u8]
+}
+
+/// SetGammaRamp: what the game's Gamma Correction slider sets.
+fn set_gamma(cpu: &mut Cpu, at: u32) -> u32 {
+    if at == 0 {
+        return DDERR_GENERIC;
+    }
+    let ramp: Vec<u16> = (0..RAMP).map(|index| cpu.r16(at + index * 2)).collect();
+    cpu.host.draw.gamma = (!changes_nothing(&ramp)).then_some(ramp);
+    DD_OK
+}
+
+/// The frame for the window through the game's gamma ramp, as 0xRRGGBB, a row after the
+/// other: the game's 16-bit colours would step visibly if they stayed 16-bit. None while
+/// the ramp changes nothing.
+pub fn frame_with_gamma(cpu: &mut Cpu) -> Option<*const u32> {
+    let ramp = cpu.host.draw.gamma.take()?;
+    let frame = frame_for_window(cpu).map(|(pixels, pitch)| {
+        let count = pitch as usize / 2 * super::GAME_HEIGHT as usize;
+        let pixels = unsafe { std::slice::from_raw_parts(pixels as *const u16, count) };
+        pixels.iter().map(|&pixel| through_ramp(&ramp, rgb_of_565(pixel))).map(|[r, g, b]| u32::from_be_bytes([0xff, r, g, b])).collect::<Vec<u32>>()
+    });
+    cpu.host.draw.gamma = Some(ramp);
+    cpu.host.draw.bright = frame?;
+    Some(cpu.host.draw.bright.as_ptr())
+}
+
+/// A frame as the window takes it, whoever draws the window.
+pub struct WindowFrame {
+    pub pixels: *const u8,
+    /// Bytes a row.
+    pub pitch: u32,
+    /// Whether a pixel is 0xRRGGBB in 32 bits (through the gamma ramp) or the game's own
+    /// 16 bits (RGB565).
+    pub true_colour: bool,
+}
+
+/// The frame for the window, with the game's gamma: OpenGL and SDL both show this one. SDL
+/// showed the plain frame up to 2026-12-23, so Gamma Correction did nothing without OpenGL.
+pub fn window_frame(cpu: &mut Cpu) -> Option<WindowFrame> {
+    if let Some(pixels) = frame_with_gamma(cpu) {
+        return Some(WindowFrame { pixels: pixels as *const u8, pitch: super::GAME_WIDTH as u32 * 4, true_colour: true });
+    }
+    let (pixels, pitch) = frame_for_window(cpu)?;
+    Some(WindowFrame { pixels, pitch, true_colour: false })
 }
 
 fn common() -> [Method; 3] {
@@ -161,18 +254,23 @@ fn write_description(cpu: &mut Cpu, at: u32, surface: &Surface) {
     write_pixel_format(cpu, at + DESC_PIXEL_FORMAT, surface.bytes);
 }
 
+/// A surface with its pixels black, or 0 if the heap can't hold one of that size.
 fn new_surface(cpu: &mut Cpu, width: u32, height: u32) -> u32 {
     let vtable = cpu.host.draw.surface_vtable;
-    let at = object(cpu, vtable);
     let bytes = cpu.host.draw.depth / 8;
-    let size = width * height * bytes;
+    let size = width.checked_mul(height).and_then(|pixels| pixels.checked_mul(bytes)).unwrap_or(u32::MAX);
     let pixels = cpu.allocate(size);
+    if pixels == 0 {
+        return 0;
+    }
     cpu.fill(pixels, size, 0);
+    let at = object(cpu, vtable);
     cpu.host.draw.surfaces.insert(at, Surface { width, height, pixels, back: 0, key: 0, bytes });
     at
 }
 
 fn create_surface(cpu: &mut Cpu) -> u32 {
+    const DDERR_OUTOFMEMORY: u32 = 0x8007_000e;
     const FLAG_BACK_BUFFERS: u32 = 0x20;
     let (desc, out) = (cpu.arg(1), cpu.arg(2));
     let flags = cpu.r32(desc + 4);
@@ -183,6 +281,9 @@ fn create_surface(cpu: &mut Cpu) -> u32 {
         (width, height) = cpu.host.display;
     }
     let surface = new_surface(cpu, width, height);
+    if surface == 0 {
+        return DDERR_OUTOFMEMORY;
+    }
     if primary {
         cpu.host.draw.primary = surface;
         if flags & FLAG_BACK_BUFFERS != 0 {
@@ -419,11 +520,14 @@ fn build_tables(cpu: &mut Cpu) {
             // beyond plain copies and colour fills.
             const CAPS_BLT: u32 = 0x40;
             const CAPS_BLT_COLOR_FILL: u32 = 0x0400_0000;
+            // DDCAPS2_PRIMARYGAMMA: the game then offers its Gamma Correction.
+            const CAPS2_PRIMARY_GAMMA: u32 = 0x2_0000;
             for at in [cpu.arg(1), cpu.arg(2)] {
                 if at != 0 {
                     let size = cpu.r32(at);
                     cpu.fill(at + 4, size.saturating_sub(4), 0);
                     cpu.w32(at + 4, CAPS_BLT | CAPS_BLT_COLOR_FILL);
+                    cpu.w32(at + 8, CAPS2_PRIMARY_GAMMA);
                 }
             }
             DD_OK
@@ -441,6 +545,7 @@ fn build_tables(cpu: &mut Cpu) {
     let mode = display2.iter().position(|(offset, _, _)| *offset == 0x54).unwrap();
     display2[mode] = method!(0x54, 6, |cpu| { set_display_mode(cpu) });
     let mut surface = common().to_vec();
+    surface[0] = method!(0x00, 3, |cpu| { query_surface(cpu) });
     surface.extend([
         method!(0x14, 6, |cpu| { blt(cpu) }),
         method!(0x1c, 6, |cpu| { blt_fast(cpu) }),
@@ -510,7 +615,21 @@ fn build_tables(cpu: &mut Cpu) {
             DD_OK
         }),
     ]);
+    let mut gamma = common().to_vec();
+    gamma.extend([
+        // GetGammaRamp and SetGammaRamp: flags, then the ramp.
+        method!(0x0c, 3, |cpu| {
+            let at = cpu.arg(2);
+            let ramp = cpu.host.draw.gamma.clone().unwrap_or_else(even_ramp);
+            for (index, value) in ramp.into_iter().enumerate() {
+                cpu.w16(at + index as u32 * 2, value);
+            }
+            DD_OK
+        }),
+        method!(0x10, 3, |cpu| { let at = cpu.arg(2); set_gamma(cpu, at) }),
+    ]);
 
+    cpu.host.draw.gamma_vtable = build_vtable(cpu, "IDirectDrawGammaControl", 5, &gamma);
     cpu.host.draw.display_vtable = build_vtable(cpu, "IDirectDraw", 23, &display);
     cpu.host.draw.display2_vtable = build_vtable(cpu, "IDirectDraw2", 24, &display2);
     cpu.host.draw.surface_vtable = build_vtable(cpu, "IDirectDrawSurface", 36, &surface);
@@ -549,6 +668,17 @@ pub fn draw_dib(cpu: &mut Cpu, header: u32, bits: u32) -> bool {
 }
 
 pub fn current_frame(cpu: &Cpu) -> Option<(u32, u32, Vec<u8>)> {
+    let (width, height, mut pixels) = plain_frame(cpu)?;
+    if let Some(ramp) = &cpu.host.draw.gamma {
+        for pixel in pixels.chunks_exact_mut(3) {
+            pixel.copy_from_slice(&through_ramp(ramp, [pixel[0], pixel[1], pixel[2]]));
+        }
+    }
+    Some((width, height, pixels))
+}
+
+/// The frame as the game drew it, before the gamma ramp.
+fn plain_frame(cpu: &Cpu) -> Option<(u32, u32, Vec<u8>)> {
     if let Some(picture) = &cpu.host.draw.window_picture {
         let bytes = picture.iter().flat_map(|p| [((p >> 11) as u32 * 255 / 31) as u8, ((p >> 5 & 63) as u32 * 255 / 63) as u8, ((p & 31) as u32 * 255 / 31) as u8]);
         return Some((super::GAME_WIDTH as u32, super::GAME_HEIGHT as u32, bytes.collect()));
@@ -573,6 +703,88 @@ pub fn current_frame(cpu: &Cpu) -> Option<(u32, u32, Vec<u8>)> {
         pixels.push(((value & 31) * 255 / 31) as u8);
     }
     Some((surface.width, surface.height, pixels))
+}
+
+#[cfg(test)]
+mod gamma_tests {
+    use super::*;
+
+    const AT: u32 = 0x0020_0000;
+
+    /// Writes the ramp Discworld Noir builds (0x4288c0) with every value raised by `lift`.
+    fn write_ramp(cpu: &mut Cpu, lift: u32) {
+        for index in 0..RAMP {
+            cpu.w16(AT + index * 2, ((index % 256) * 256 + lift).min(0xffff) as u16);
+        }
+    }
+
+    /// A primary surface of one colour, as the game's screen.
+    fn grey_screen(cpu: &mut Cpu, pixel: u16) {
+        let (width, height) = (crate::host::GAME_WIDTH as u32, crate::host::GAME_HEIGHT as u32);
+        let surface = new_surface(cpu, width, height);
+        cpu.host.draw.primary = surface;
+        let pixels = surface_of(cpu, surface).pixels;
+        for index in 0..width * height {
+            cpu.w16(pixels + index * 2, pixel);
+        }
+    }
+
+    #[test]
+    fn the_games_starting_ramp_leaves_the_picture_alone() {
+        let mut cpu = crate::cpu::test_cpu();
+        grey_screen(&mut cpu, 0x8410);
+        write_ramp(&mut cpu, 0);
+        assert_eq!(set_gamma(&mut cpu, AT), DD_OK);
+        assert!(cpu.host.draw.gamma.is_none());
+        assert!(frame_with_gamma(&mut cpu).is_none());
+        assert!(changes_nothing(&even_ramp()));
+    }
+
+    #[test]
+    fn a_raised_ramp_brightens_what_the_window_and_a_shot_show() {
+        let mut cpu = crate::cpu::test_cpu();
+        grey_screen(&mut cpu, 0x8410);
+        let before = current_frame(&cpu).unwrap().2;
+        write_ramp(&mut cpu, 0x2000);
+        assert_eq!(set_gamma(&mut cpu, AT), DD_OK);
+        let after = current_frame(&cpu).unwrap().2;
+        assert_eq!(after[..3], [before[0] + 0x20, before[1] + 0x20, before[2] + 0x20]);
+        let window = unsafe { *frame_with_gamma(&mut cpu).unwrap() };
+        assert_eq!(window.to_be_bytes()[1..], after[..3]);
+        // Back to the start: the plain picture again.
+        write_ramp(&mut cpu, 0);
+        set_gamma(&mut cpu, AT);
+        assert_eq!(current_frame(&cpu).unwrap().2, before);
+    }
+
+    #[test]
+    fn the_window_gets_the_bright_frame_in_32_bits_and_the_plain_one_in_16() {
+        let mut cpu = crate::cpu::test_cpu();
+        grey_screen(&mut cpu, 0x8410);
+        let width = crate::host::GAME_WIDTH as u32;
+        let plain = window_frame(&mut cpu).unwrap();
+        assert_eq!((plain.true_colour, plain.pitch), (false, width * 2));
+        assert_eq!(unsafe { *(plain.pixels as *const u16) }, 0x8410);
+        write_ramp(&mut cpu, 0x2000);
+        set_gamma(&mut cpu, AT);
+        let bright = window_frame(&mut cpu).unwrap();
+        assert_eq!((bright.true_colour, bright.pitch), (true, width * 4));
+        let shown = current_frame(&cpu).unwrap().2;
+        // The first pixel, and the last of the last row the pitch leads to.
+        for index in [0, (width * crate::host::GAME_HEIGHT as u32 - 1) as usize] {
+            let pixel = unsafe { *(bright.pixels as *const u32).add(index) };
+            assert_eq!(pixel.to_be_bytes()[1..], shown[index * 3..index * 3 + 3]);
+        }
+        write_ramp(&mut cpu, 0);
+        set_gamma(&mut cpu, AT);
+        assert!(!window_frame(&mut cpu).unwrap().true_colour);
+    }
+
+    #[test]
+    fn a_missing_ramp_is_refused() {
+        let mut cpu = crate::cpu::test_cpu();
+        assert_eq!(set_gamma(&mut cpu, 0), DDERR_GENERIC);
+    }
 }
 
 pub fn find(name: &str) -> Option<GuestFn> {

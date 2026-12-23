@@ -243,7 +243,8 @@ enum Row {
     Renderer,
     /// Whether each picture waits for the display's refresh. Off by default (user, 2026-12-11).
     Vsync,
-    /// How the picture is put in the window: smooth, sharp or pixel-perfect (`host::scaling`).
+    /// How the picture is put in the window: enhanced, smooth, sharp or pixel-perfect
+    /// (`host::scaling`).
     Scaling,
     /// How much the colours are pushed: Off, Light or Strong (`host::scaling::Vivid`).
     Vivid,
@@ -2462,24 +2463,25 @@ mod tests {
         assert_eq!(loader::settings_from_arguments(&game, &arguments(&["--vivid=loud"])).vivid, scaling::Vivid::Off);
     }
 
-    /// Smooth, the way the game was shown before (the largest picture that fits the screen),
-    /// unless asked for; Enter and `>` go on round, `<` back, and the command line names a mode.
+    /// Enhanced (user, 2026-12-23) unless another is asked for; Enter and `>` go on round, `<`
+    /// back, and the command line names a mode.
     #[test]
-    fn scaling_starts_smooth_and_the_row_steps_round() {
+    fn scaling_starts_enhanced_and_the_row_steps_round() {
         let game = game_with(&[], &[]);
         let arguments = |list: &[&str]| list.iter().map(|argument| argument.to_string()).collect::<Vec<_>>();
         let mut settings = loader::settings_from_arguments(&game, &[]);
-        assert_eq!(settings.scaling, scaling::Mode::Smooth);
-        assert_eq!(value_text(&game, Row::Scaling, &settings).as_deref(), Some("< Smooth >"));
+        assert_eq!(settings.scaling, scaling::Mode::Enhanced);
+        assert_eq!(value_text(&game, Row::Scaling, &settings).as_deref(), Some("< Enhanced >"));
         let mut shown = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             settings.scaling = settings.scaling.after(0);
             shown.push(value_text(&game, Row::Scaling, &settings).unwrap());
         }
-        assert_eq!(shown, ["< Sharp >", "< Pixel-perfect >", "< Smooth >"]);
+        assert_eq!(shown, ["< Smooth >", "< Sharp >", "< Pixel-perfect >", "< Enhanced >"]);
         assert_eq!(settings.scaling.after(-1), scaling::Mode::Pixel);
+        assert_eq!(loader::settings_from_arguments(&game, &arguments(&["--scaling=smooth"])).scaling, scaling::Mode::Smooth);
         assert_eq!(loader::settings_from_arguments(&game, &arguments(&["--scaling=pixel"])).scaling, scaling::Mode::Pixel);
-        assert_eq!(loader::settings_from_arguments(&game, &arguments(&["--scaling=blurry"])).scaling, scaling::Mode::Smooth);
+        assert_eq!(loader::settings_from_arguments(&game, &arguments(&["--scaling=blurry"])).scaling, scaling::Mode::Enhanced);
         // The longest value fits its row beside the label.
         assert!(font::ROW.text_width("Scaling") + font::ROW.text_width("< Pixel-perfect >") <= WIDTH - 2.0 * MARGIN - 8.0);
     }

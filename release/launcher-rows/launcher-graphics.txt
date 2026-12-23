@@ -1,7 +1,7 @@
 tab: Graphics
 row: Display | < Window >
 row: VSync | < Off >
-row: Scaling | < Smooth >
+row: Scaling | < Enhanced >
 row: Vivid colours | < Off >
 row: Start game | 
 row: Quit | 

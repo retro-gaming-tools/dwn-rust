@@ -88,7 +88,20 @@ const WM_XBUTTONDOWN: u32 = 0x20b;
 const WM_XBUTTONUP: u32 = 0x20c;
 /// One notch of a wheel, as Windows counts it.
 const WHEEL_DELTA: f32 = 120.0;
+const WM_CLOSE: u32 = 0x10;
 const WM_KEYDOWN: u32 = 0x100;
+pub const WM_SYSKEYDOWN: u32 = 0x104;
+const WM_SYSKEYUP: u32 = 0x105;
+const WM_SYSCHAR: u32 = 0x106;
+/// The virtual key of Alt.
+pub const VK_MENU: u32 = 0x12;
+const KEY_ENTER: u32 = 13;
+const KEY_LEFT_ALT: u32 = 0x4000_00e2;
+const SCANCODE_LEFT_ALT: u32 = 226;
+/// SDL_Keymod: left Alt, both Ctrl keys and AltGr.
+const MOD_LEFT_ALT: u32 = 0x100;
+const MOD_CTRL: u32 = 0xc0;
+const MOD_ALTGR: u32 = 0x4000;
 const WM_KEYUP: u32 = 0x101;
 const WM_CHAR: u32 = 0x102;
 const WM_MOUSEMOVE: u32 = 0x200;
@@ -176,6 +189,9 @@ impl GlScreen {
         let create_surface: unsafe extern "C" fn(c_int, c_int, u32) -> Pointer = symbol(library, "SDL_CreateSurface");
         let software_renderer: unsafe extern "C" fn(Pointer) -> Pointer = symbol(library, "SDL_CreateSoftwareRenderer");
         let context = create_context(window);
+        // Mesa's llvmpipe can put in its own fault handlers, which only print
+        // "Segmentation fault": the runtime's crash report takes them back.
+        crate::sys::catch_faults();
         if context.is_null() {
             crate::runlog::say("no OpenGL 3.3 here, so the processor draws");
             return None;
@@ -350,7 +366,10 @@ pub struct Video {
     hotkey_typed: bool,
     /// Draws to the window, or with OpenGL to the surface that goes over the picture.
     renderer: Pointer,
+    /// The game's picture in a window SDL draws (no OpenGL).
     texture: Pointer,
+    /// Whether that texture takes 32-bit pixels instead of the game's 16-bit ones.
+    true_colour: bool,
     gl: Option<GlScreen>,
     last_present: Instant,
     /// The last frame shown: whether it was Glide's, and its swap or flip count.
@@ -505,6 +524,7 @@ impl Video {
                 hotkey_typed: false,
                 renderer,
                 texture,
+                true_colour: false,
                 gl,
                 last_present: Instant::now(),
                 shown_frame: None,
@@ -597,7 +617,7 @@ impl Video {
             return;
         }
         let (presentation, filter) = match scaling::mode() {
-            Mode::Smooth => (LOGICAL_LETTERBOX, SCALE_LINEAR),
+            Mode::Smooth | Mode::Enhanced => (LOGICAL_LETTERBOX, SCALE_LINEAR),
             Mode::Sharp => (LOGICAL_LETTERBOX, SCALE_PIXELART),
             Mode::Pixel => (LOGICAL_INTEGER_SCALE, SCALE_NEAREST),
         };
@@ -677,9 +697,77 @@ impl Video {
         }
     }
 
+    /// Makes SDL's texture take frames of this kind (`ddraw::WindowFrame::true_colour`): the
+    /// game's gamma changes it, so only when the slider leaves its start or comes back.
+    /// False if SDL can't, and the frame isn't shown then.
+    fn take_format(&mut self, true_colour: bool) -> bool {
+        if self.true_colour == true_colour {
+            return true;
+        }
+        let format = if true_colour { PIXELFORMAT_XRGB8888 } else { PIXELFORMAT_RGB565 };
+        let texture = unsafe { (self.create_texture)(self.renderer, format, TEXTUREACCESS_STREAMING, WIDTH, HEIGHT) };
+        if texture.is_null() {
+            return false;
+        }
+        unsafe { (self.destroy_texture)(self.texture) };
+        self.texture = texture;
+        self.true_colour = true_colour;
+        // The filter belongs to the texture.
+        self.apply_scaling();
+        true
+    }
+
+    /// Draws the texture to a window without OpenGL, not yet presented.
+    fn draw_sdl(&self) {
+        unsafe {
+            // The bars beside the picture take the draw colour, which the
+            // frame counter leaves white.
+            (self.set_color)(self.renderer, 0, 0, 0, 255);
+            (self.render_clear)(self.renderer);
+            // Only the rows the game draws in: an SDL_FRect of x, y, width, height.
+            let shown = [0.0f32, 0.0, WIDTH as f32, VIEW_HEIGHT as f32];
+            (self.render_texture)(self.renderer, self.texture, shown.as_ptr() as *const c_void, std::ptr::null());
+        }
+    }
+
+    /// `window_picture` for a window SDL draws: the picture without its bars, drawn again
+    /// and read back.
+    fn window_picture_sdl(&self) -> Option<(u32, u32, Vec<u8>)> {
+        const PIXELFORMAT_RGB24: u32 = 0x1710_1803;
+        self.draw_sdl();
+        unsafe {
+            let library = sys::open_sdl();
+            if library.is_null() {
+                return None;
+            }
+            let read_pixels: unsafe extern "C" fn(Pointer, *const c_void) -> Pointer = symbol(library, "SDL_RenderReadPixels");
+            let convert: unsafe extern "C" fn(Pointer, u32) -> Pointer = symbol(library, "SDL_ConvertSurface");
+            let destroy: unsafe extern "C" fn(Pointer) = symbol(library, "SDL_DestroySurface");
+            let read = read_pixels(self.renderer, std::ptr::null());
+            if read.is_null() {
+                return None;
+            }
+            let rgb = convert(read, PIXELFORMAT_RGB24);
+            destroy(read);
+            if rgb.is_null() {
+                return None;
+            }
+            // SDL_Surface: flags, format, width, height, bytes a row, then the pixels.
+            let sizes = (rgb as *const u8).add(8) as *const c_int;
+            let (width, height, pitch) = (*sizes as usize, *sizes.add(1) as usize, *sizes.add(2) as usize);
+            let pixels = *((rgb as *const u8).add(SURFACE_PIXELS) as *const *const u8);
+            let rows = (0..height).flat_map(|y| std::slice::from_raw_parts(pixels.add(y * pitch), width * 3).iter().copied()).collect();
+            destroy(rgb);
+            Some((width as u32, height as u32, rows))
+        }
+    }
+
     /// What the window shows, as RGB with the top row first, for a script's
-    /// `window` step. Only with OpenGL: it's drawn again and read back.
+    /// `window` step: it's drawn again and read back.
     pub fn window_picture(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        if self.gl.is_none() {
+            return self.window_picture_sdl();
+        }
         let overlay = self.gl.as_ref()?.overlay_shown;
         self.draw_gl(Picture::Last, overlay);
         let screen = self.gl.as_ref()?;
@@ -728,7 +816,7 @@ impl Video {
                 let crop = VIEW_HEIGHT as f32 / HEIGHT as f32;
                 let view = (screen.frame_size.0 as f32, screen.frame_size.1 as f32 * crop);
                 let filter = scaling::filter(scaling::mode(), (window_width, window_height), (WIDTH, VIEW_HEIGHT));
-                screen.present.draw(gl, screen.frame, screen.frame_size, view, (width, height), filter, scaling::vivid().amounts());
+                screen.present.draw(gl, screen.frame, screen.frame_size, view, (x, y, width, height), filter, scaling::vivid().amounts());
             } else if screen.shown != 0 {
                 screen.cover.draw_top(gl, screen.shown, true, false, VIEW_HEIGHT as f32 / HEIGHT as f32);
             }
@@ -801,13 +889,19 @@ impl Video {
     }
 }
 
+/// The nearest place on the game's picture to one the game asks for. The numbers are signed:
+/// Discworld Noir's arrow keys step past the left and top edges.
+fn kept_on_picture(x: u32, y: u32) -> (u32, u32) {
+    ((x as i32).clamp(0, WIDTH as i32 - 1) as u32, (y as i32).clamp(0, VIEW_HEIGHT as i32 - 1) as u32)
+}
+
 /// The game's `SetCursorPos`. Games that scroll or turn on a drag put the cursor
 /// back each frame and read how far it went. Only the game's pointer moves, so
 /// the next mouse event would report the real cursor, still far away, and the
 /// view would jump. While a button is held, the pointer follows the mouse's
 /// movement instead.
 pub fn set_cursor(cpu: &mut Cpu, x: u32, y: u32) {
-    cpu.host.pointer = (x.min(639), y.min(VIEW_HEIGHT as u32 - 1));
+    cpu.host.pointer = kept_on_picture(x, y);
     let held = cpu.host.mouse.buttons;
     if let Some(video) = cpu.host.video.as_mut() {
         if held != 0 && !video.relative {
@@ -832,6 +926,7 @@ impl Video {
             let texture = (self.create_texture)(self.renderer, PIXELFORMAT_XRGB8888, TEXTUREACCESS_STREAMING, width as c_int, height as c_int);
             if !texture.is_null() {
                 self.texture = texture;
+                self.true_colour = true;
             }
         }
     }
@@ -948,6 +1043,84 @@ pub fn post_key(cpu: &mut Cpu, code: u32, down: bool, character: Option<u32>) {
     let character = character.or(matches!(code, 8 | 9 | 13 | 27).then_some(code));
     if let (true, Some(character)) = (down, character) {
         cpu.host.post((WM_CHAR, character, lparam));
+    }
+}
+
+/// The left Alt key.
+#[derive(Default)]
+pub struct AltKey {
+    pub held: bool,
+    /// Another key was pressed while it was held.
+    used: bool,
+}
+
+/// Whether a key pressed with these SDL modifiers is one of Windows' Alt combinations.
+/// Ctrl+Alt isn't, and only the left Alt counts: the right one is AltGr on many
+/// keyboards, which types characters.
+fn with_alt(modifiers: u32) -> bool {
+    modifiers & MOD_LEFT_ALT != 0 && modifiers & (MOD_CTRL | MOD_ALTGR) == 0
+}
+
+/// The left Alt key itself, as Windows reports it: a system key, except for its release
+/// after a combination, which is a plain WM_KEYUP.
+fn post_alt(cpu: &mut Cpu, down: bool, repeated: bool) {
+    const ALT_DOWN: u32 = 1 << 29;
+    let lparam = key_lparam(VK_MENU, down);
+    cpu.host.alt.held = down;
+    if down {
+        cpu.host.alt.used &= repeated;
+        cpu.host.post((WM_SYSKEYDOWN, VK_MENU, lparam | ALT_DOWN));
+    } else {
+        let message = if cpu.host.alt.used { WM_KEYUP } else { WM_SYSKEYUP };
+        cpu.host.post((message, VK_MENU, lparam));
+    }
+}
+
+/// A key pressed or released while Alt is held. Discworld Noir quits on F4 in
+/// WM_SYSKEYDOWN (0x4485a2) and on X in WM_SYSCHAR (0x43e21c); as plain key messages
+/// both did nothing. `key` is SDL's keycode, which for a character is the character.
+fn post_with_alt(cpu: &mut Cpu, code: u32, key: u32, down: bool) {
+    const ALT_DOWN: u32 = 1 << 29;
+    let lparam = key_lparam(code, down) | ALT_DOWN;
+    cpu.host.alt.used = true;
+    cpu.host.post((if down { WM_SYSKEYDOWN } else { WM_SYSKEYUP }, code, lparam));
+    if down && (33..127).contains(&key) {
+        cpu.host.post((WM_SYSCHAR, key, lparam));
+    }
+}
+
+/// Between full screen and a window.
+fn toggle_fullscreen(cpu: &mut Cpu) {
+    if let Some(video) = cpu.host.video.as_mut() {
+        video.fullscreen = !video.fullscreen;
+        unsafe { (video.set_fullscreen)(video.window, video.fullscreen) };
+    }
+}
+
+/// For the script's `alt:KEY` step: Alt and a key (`x`, `f4`, `enter`) pressed and
+/// released, as SDL delivers them, through the same code as a player's.
+pub(crate) fn script_alt(cpu: &mut Cpu, name: &str) {
+    let (scancode, key) = match name {
+        "f4" => (61, 0x4000_003d),
+        "enter" => (40, KEY_ENTER),
+        _ => match name.chars().next().and_then(us_key) {
+            Some((scancode, key, _)) => (scancode, key),
+            None => return println!("alt step: no such key: {name:?}"),
+        },
+    };
+    for (kind, scancode, key, modifiers) in [
+        (EVENT_KEY_DOWN, SCANCODE_LEFT_ALT, KEY_LEFT_ALT, MOD_LEFT_ALT),
+        (EVENT_KEY_DOWN, scancode, key, MOD_LEFT_ALT),
+        (EVENT_KEY_UP, scancode, key, MOD_LEFT_ALT),
+        (EVENT_KEY_UP, SCANCODE_LEFT_ALT, KEY_LEFT_ALT, 0),
+    ] {
+        let mut event = Event([0; 128]);
+        event.set_u32(0, kind);
+        event.set_u32(24, scancode);
+        event.set_u32(28, key);
+        event.set_u32(32, modifiers);
+        event.0[36] = (kind == EVENT_KEY_DOWN) as u8;
+        handle_event(cpu, &event);
     }
 }
 
@@ -1114,9 +1287,36 @@ fn windows_character(character: char) -> Option<u32> {
     }
 }
 
+/// How long the game may take to end after its window was closed.
+const CLOSING_LIMIT: Duration = Duration::from_secs(5);
+
+/// The player closed the window. As Windows does, the port tells the game with WM_CLOSE
+/// and lets it end by itself: Discworld Noir writes its options (volumes, subtitles) only
+/// then, on WM_DESTROY (0x448286). Ending the program here lost them (user, 2026-12-23).
+/// A second click on the cross changes nothing.
+pub(crate) fn close_window(cpu: &mut Cpu) {
+    if cpu.host.closing.is_none() {
+        cpu.host.closing = Some(Instant::now());
+        cpu.host.messages.push_back((WM_CLOSE, 0, 0));
+    }
+}
+
+/// Whether the game was told to end at `closing` and still runs too long after it.
+fn close_overdue(closing: Option<Instant>, now: Instant) -> bool {
+    closing.is_some_and(|since| now.duration_since(since) >= CLOSING_LIMIT)
+}
+
+/// Ends the program when the game doesn't react to its window being closed.
+pub(crate) fn end_if_overdue(cpu: &Cpu) {
+    if close_overdue(cpu.host.closing, Instant::now()) {
+        crate::runlog::say("the game didn't end after its window was closed: ending it");
+        std::process::exit(if cpu.host.script.scripted { 3 } else { 0 });
+    }
+}
+
 pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
     match event.u32_at(0) {
-        EVENT_QUIT => std::process::exit(0),
+        EVENT_QUIT => close_window(cpu),
         EVENT_MOUSE_MOTION => {
             // The pointer follows the mouse's movement. A script's `mousemove`
             // runs without a window too.
@@ -1196,8 +1396,25 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
                 }
                 return;
             }
+            let (modifiers, repeated) = (event.u32_at(32) & 0xffff, event.0[37] != 0);
+            // Alt+Enter, as F11. The game's own switch (0x4484d9) would only change how it
+            // draws into a window it doesn't have here, so it doesn't get the key.
+            if key == KEY_ENTER && with_alt(modifiers) {
+                cpu.host.alt.used = true;
+                if down && !repeated {
+                    toggle_fullscreen(cpu);
+                }
+                return;
+            }
             cpu.host.input.key(event.u32_at(24), down);
-            if let Some(code) = virtual_key(key) {
+            // A release of Alt that was pressed counts even if Ctrl is down by now.
+            if key == KEY_LEFT_ALT && (with_alt(modifiers | MOD_LEFT_ALT) || !down && cpu.host.alt.held) {
+                post_alt(cpu, down, repeated);
+                return;
+            }
+            if let Some(code) = virtual_key(key).filter(|_| with_alt(modifiers)) {
+                post_with_alt(cpu, code, key, down);
+            } else if let Some(code) = virtual_key(key) {
                 // Windows sends a character for Enter, Backspace, Tab and Escape too,
                 // and text fields such as a save's name wait for it. Other characters
                 // come as text (EVENT_TEXT_INPUT), in the player's keyboard layout:
@@ -1206,6 +1423,8 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
                 post_key(cpu, code, down, None);
             }
         }
+        // With Alt held a letter is a command, not text.
+        EVENT_TEXT_INPUT if cpu.host.alt.held => {}
         EVENT_TEXT_INPUT => {
             if let Some(video) = cpu.host.video.as_mut() {
                 if std::mem::take(&mut video.hotkey_typed) {
@@ -1264,6 +1483,10 @@ fn step_scaling(cpu: &mut Cpu) {
         video.apply_scaling();
     }
     keep_choice(cpu, "scaling", mode.name());
+    if mode == Mode::Enhanced && cpu.host.video.as_ref().is_some_and(|video| video.gl.is_none()) {
+        crate::host::show_note(cpu, "Enhanced scaling needs OpenGL");
+        return;
+    }
     let key = hotkeys::display_name(hotkeys::key(hotkeys::SCALING));
     crate::host::show_note(cpu, &format!("Scaling: {} ({key})", mode.label()));
 }
@@ -1306,12 +1529,7 @@ fn run_hotkey(cpu: &mut Cpu, hotkey: Option<usize>, down: bool) -> bool {
         hotkeys::VSYNC => toggle_vsync(cpu),
         hotkeys::SCALING => step_scaling(cpu),
         hotkeys::VIVID => step_vivid(cpu),
-        hotkeys::FULLSCREEN => {
-            if let Some(video) = cpu.host.video.as_mut() {
-                video.fullscreen = !video.fullscreen;
-                unsafe { (video.set_fullscreen)(video.window, video.fullscreen) };
-            }
-        }
+        hotkeys::FULLSCREEN => toggle_fullscreen(cpu),
         _ => {}
     }
     true
@@ -1352,8 +1570,9 @@ pub fn pump(cpu: &mut Cpu) {
             let from_processor = crate::host::glide::front(cpu)
                 .map(|(width, height, pixels)| Picture::Pixels(pixels.as_ptr() as *const c_void, width as c_int, height as c_int, gl::BGRA, gl::UNSIGNED_BYTE));
             let picture = from_card.or(from_processor).or_else(|| {
-                let (pixels, _) = crate::host::ddraw::frame_for_window(cpu)?;
-                Some(Picture::Pixels(pixels as *const c_void, WIDTH, HEIGHT, gl::RGB, gl::UNSIGNED_SHORT_5_6_5))
+                let frame = crate::host::ddraw::window_frame(cpu)?;
+                let (format, kind) = if frame.true_colour { (gl::BGRA, gl::UNSIGNED_BYTE) } else { (gl::RGB, gl::UNSIGNED_SHORT_5_6_5) };
+                Some(Picture::Pixels(frame.pixels as *const c_void, WIDTH, HEIGHT, format, kind))
             });
             if let Some(picture) = picture {
                 let started = Instant::now();
@@ -1373,19 +1592,15 @@ pub fn pump(cpu: &mut Cpu) {
         }
         let frame = match crate::host::glide::front(cpu) {
             Some((width, _, pixels)) => Some((pixels.as_ptr() as *const c_void, width as c_int * 4)),
-            None => crate::host::ddraw::frame_for_window(cpu).map(|(pixels, pitch)| (pixels as *const c_void, pitch as c_int)),
+            None => crate::host::ddraw::window_frame(cpu)
+                .filter(|frame| video.take_format(frame.true_colour))
+                .map(|frame| (frame.pixels as *const c_void, frame.pitch as c_int)),
         };
         if let Some((pixels, pitch)) = frame {
             let started = Instant::now();
             unsafe {
                 (video.update_texture)(video.texture, std::ptr::null(), pixels, pitch);
-                // The bars beside the picture take the draw colour, which the
-                // frame counter leaves white.
-                (video.set_color)(video.renderer, 0, 0, 0, 255);
-                (video.render_clear)(video.renderer);
-                // Only the rows the game draws in: an SDL_FRect of x, y, width, height.
-                let shown = [0.0f32, 0.0, WIDTH as f32, VIEW_HEIGHT as f32];
-                (video.render_texture)(video.renderer, video.texture, shown.as_ptr() as *const c_void, std::ptr::null());
+                video.draw_sdl();
                 video.draw_hud(video.renderer, 1.0);
                 (video.render_present)(video.renderer);
             }
@@ -1399,6 +1614,34 @@ pub fn pump(cpu: &mut Cpu) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pointer_set_past_an_edge_stays_at_that_edge() {
+        assert_eq!(kept_on_picture(-1i32 as u32, 200), (0, 200), "left");
+        assert_eq!(kept_on_picture(300, -20i32 as u32), (300, 0), "top");
+        assert_eq!(kept_on_picture(640, 432), (639, 431), "right and bottom");
+        assert_eq!(kept_on_picture(339, 234), (339, 234));
+    }
+
+    #[test]
+    fn closing_the_window_tells_the_game_once_and_leaves_the_end_to_it() {
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.host.messages.clear();
+        let mut event = Event([0; 128]);
+        event.set_u32(0, EVENT_QUIT);
+        handle_event(&mut cpu, &event);
+        handle_event(&mut cpu, &event);
+        let messages: Vec<_> = cpu.host.messages.iter().copied().collect();
+        assert_eq!(messages, [(WM_CLOSE, 0, 0)]);
+    }
+
+    #[test]
+    fn a_game_that_ignores_the_closed_window_is_ended_after_a_while() {
+        let closed = Instant::now();
+        assert!(!close_overdue(None, closed + CLOSING_LIMIT * 9));
+        assert!(!close_overdue(Some(closed), closed + CLOSING_LIMIT / 2));
+        assert!(close_overdue(Some(closed), closed + CLOSING_LIMIT));
+    }
 
     #[test]
     fn mouse_messages_report_every_button_held() {
@@ -1544,6 +1787,41 @@ mod tests {
         let mut cpu = crate::cpu::test_cpu();
         post_key(&mut cpu, 0x41, true, Some('a' as u32));
         assert_eq!(cpu.host.messages.back(), Some(&(WM_CHAR, 'a' as u32, 0x001e_0001)));
+    }
+
+    /// The messages of a scripted Alt combination, without their lParams.
+    fn alt_messages(name: &str) -> Vec<(u32, u32)> {
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.host.messages.clear();
+        script_alt(&mut cpu, name);
+        cpu.host.messages.iter().map(|&(message, wparam, _)| (message, wparam)).collect()
+    }
+
+    #[test]
+    fn alt_x_and_alt_f4_reach_the_game_as_windows_sends_them() {
+        // The game quits on WM_SYSCHAR 'x' and on WM_SYSKEYDOWN of F4 (0x73).
+        assert_eq!(
+            alt_messages("x"),
+            [(WM_SYSKEYDOWN, VK_MENU), (WM_SYSKEYDOWN, 'X' as u32), (WM_SYSCHAR, 'x' as u32), (WM_SYSKEYUP, 'X' as u32), (WM_KEYUP, VK_MENU)]
+        );
+        assert_eq!(
+            alt_messages("f4"),
+            [(WM_SYSKEYDOWN, VK_MENU), (WM_SYSKEYDOWN, 0x73), (WM_SYSKEYUP, 0x73), (WM_KEYUP, VK_MENU)]
+        );
+    }
+
+    #[test]
+    fn alt_enter_is_the_ports_and_never_reaches_the_game() {
+        assert_eq!(alt_messages("enter"), [(WM_SYSKEYDOWN, VK_MENU), (WM_KEYUP, VK_MENU)]);
+    }
+
+    #[test]
+    fn altgr_and_ctrl_alt_keep_their_plain_keys() {
+        assert!(with_alt(MOD_LEFT_ALT));
+        assert!(!with_alt(MOD_LEFT_ALT | 0x40), "left Ctrl");
+        assert!(!with_alt(MOD_ALTGR));
+        assert!(!with_alt(0x200), "right Alt");
+        assert!(!with_alt(0));
     }
 
     #[test]

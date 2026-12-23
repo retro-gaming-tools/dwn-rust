@@ -242,6 +242,7 @@ pub fn find_kernel32(name: &str) -> Option<GuestFn> {
         "LocalAlloc" 2 |cpu| {
             let (flags, size) = (cpu.arg(0), cpu.arg(1));
             let block = cpu.allocate(size.max(1));
+            if block == 0 { return 0; }
             if flags & LMEM_ZEROINIT != 0 { cpu.fill(block, size, 0); }
             block
         }
@@ -319,8 +320,9 @@ pub fn find_kernel32(name: &str) -> Option<GuestFn> {
 pub fn find_user32(name: &str) -> Option<GuestFn> {
     table! { name;
         "LoadStringA" 4 |cpu| { let (module, id, target, capacity) = (cpu.arg(0), cpu.arg(1), cpu.arg(2), cpu.arg(3)); load_string(cpu, module, id, target, capacity) }
-        // No key state is kept yet: nothing reads as held.
-        "GetKeyState" 1 |_cpu| { 0 }
+        // Only Alt's state is kept, the one key the game asks for (0x4485fd). The top bit
+        // of the 16-bit result says it is held.
+        "GetKeyState" 1 |cpu| { if cpu.arg(0) == super::video::VK_MENU && cpu.host.alt.held { 0xffff_8000 } else { 0 } }
         "GetClientRect" 2 |cpu| {
             let at = cpu.arg(1);
             cpu.w32(at, 0); cpu.w32(at + 4, 0); cpu.w32(at + 8, super::GAME_WIDTH as u32); cpu.w32(at + 12, super::GAME_HEIGHT as u32);

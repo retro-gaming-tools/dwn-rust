@@ -131,6 +131,14 @@ fn system_parameter(action: u32) -> &'static [u32] {
     }
 }
 
+/// Whether Windows closes the window for a message the game leaves to it: Alt+F4.
+/// Discworld Noir passes the key on after opening its own quit question, so the
+/// original ends at once.
+fn closes_window(message: u32, wparam: u32) -> bool {
+    const VK_F4: u32 = 0x73;
+    message == video::WM_SYSKEYDOWN && wparam == VK_F4
+}
+
 fn peek_message(cpu: &mut Cpu, at: u32, first: u32, last: u32, flags: u32) -> u32 {
     const REMOVE: u32 = 1;
     // The game's other threads get their turn once a frame (threads.rs).
@@ -139,6 +147,7 @@ fn peek_message(cpu: &mut Cpu, at: u32, first: u32, last: u32, flags: u32) -> u3
     // thread; another thread's message loop only takes its messages.
     if super::threads::is_main() {
         script::advance(cpu);
+        video::end_if_overdue(cpu);
         video::pump(cpu);
         gamepad::advance(cpu);
         audio::pump(cpu);
@@ -323,6 +332,9 @@ pub fn find_user(name: &str) -> Option<GuestFn> {
         // quits on the WM_DESTROY that sends: Drakan's Exit posts WM_CLOSE.
         "DefWindowProcA" 4 |cpu| {
             const WM_CLOSE: u32 = 0x10;
+            if cpu.arg(0) == cpu.host.window && closes_window(cpu.arg(1), cpu.arg(2)) {
+                video::close_window(cpu);
+            }
             if cpu.arg(1) == WM_CLOSE && cpu.arg(0) == cpu.host.window {
                 send(cpu, WM_DESTROY, 0, 0);
                 send(cpu, WM_NCDESTROY, 0, 0);
@@ -346,7 +358,7 @@ pub fn find_user(name: &str) -> Option<GuestFn> {
         "ReleaseDC" 2 |_cpu| { 1 }
         "FillRect" 3 |_cpu| { 1 }
         "MessageBoxA" 4 |cpu| {
-            println!("message box: {}: {}", cpu.string(cpu.arg(2)), cpu.string(cpu.arg(1)));
+            crate::runlog::say(&format!("message box: {}: {}", cpu.string(cpu.arg(2)), cpu.string(cpu.arg(1))));
             1
         }
     }
@@ -387,7 +399,7 @@ pub fn find_gdi(name: &str) -> Option<GuestFn> {
 
 #[cfg(test)]
 mod tests {
-    use super::{system_parameter, take_message};
+    use super::{closes_window, system_parameter, take_message, video};
     use std::collections::VecDeque;
 
     const WM_CLOSE: u32 = 0x10;
@@ -427,6 +439,13 @@ mod tests {
         assert_eq!(messages, queue());
         assert_eq!(take_message(&mut messages, 0x200, 0x20e, true), None);
         assert_eq!(take_message(&mut VecDeque::new(), 0, 0, true), None);
+    }
+
+    #[test]
+    fn only_alt_f4_closes_the_window() {
+        assert!(closes_window(video::WM_SYSKEYDOWN, 0x73));
+        assert!(!closes_window(video::WM_SYSKEYDOWN, 'X' as u32));
+        assert!(!closes_window(0x100, 0x73), "F4 alone opens the other inventories");
     }
 
     #[test]
