@@ -43,12 +43,30 @@ pub fn start(title: &str, version: &str, fallback: impl FnOnce() -> Option<PathB
     line(&format!("{title} {version}, on {} {}", std::env::consts::OS, std::env::consts::ARCH));
 }
 
-/// Adds a line. Never waits, so the panic hook can use it.
+/// How long a line waits for another thread's to be written.
+const PATIENCE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Adds a line. Waits a moment for a line another thread is writing (it was left out
+/// before 2026-12-23), but never for good, so the panic hook can use it: a panic in
+/// the middle of a line holds the log on its own thread.
 pub fn line(text: &str) {
-    if let Ok(mut log) = LOG.try_lock() {
-        if let Some(file) = log.as_mut() {
-            let _ = file.write_all(format!("{text}\n").as_bytes());
+    write_line(&LOG, text);
+}
+
+fn write_line(log: &Mutex<Option<std::fs::File>>, text: &str) {
+    let start = std::time::Instant::now();
+    let mut log = loop {
+        match log.try_lock() {
+            Ok(log) => break log,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if start.elapsed() < PATIENCE => {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return,
         }
+    };
+    if let Some(file) = log.as_mut() {
+        let _ = file.write_all(format!("{text}\n").as_bytes());
     }
 }
 
@@ -66,4 +84,40 @@ pub fn path() -> Option<PathBuf> {
 /// A scripted or headless run must never wait on a message box.
 pub fn automated() -> bool {
     std::env::var("RECOMP_SCRIPT").is_ok_and(|script| !script.trim().is_empty()) || std::env::var_os("RECOMP_HEADLESS").is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_line;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_line_written_while_another_thread_writes_is_kept() {
+        let path = std::env::temp_dir().join(format!("runlog-{}.log", std::process::id()));
+        let log = Mutex::new(std::fs::File::create(&path).ok());
+        let (held, ready) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _writing = log.lock().unwrap();
+                held.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            });
+            ready.recv().unwrap();
+            write_line(&log, "kept");
+        });
+        let written = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, "kept\n");
+    }
+
+    #[test]
+    fn a_log_its_own_thread_holds_is_given_up_soon() {
+        // As a panic in the middle of a line: the hook logs the panic on that thread.
+        let log = Mutex::new(None);
+        let _writing = log.lock().unwrap();
+        let before = Instant::now();
+        write_line(&log, "lost");
+        assert!(before.elapsed() < Duration::from_secs(1));
+    }
 }

@@ -30,7 +30,7 @@ The settings are on tabs along the top: **Main**, **Graphics**, **Hotkeys** and 
 
 - **Game files** (information only): where your copy of the game is, and which version was found, or what's missing.
 - **Choose folder...**: pick a folder in a dialog. You can also drop a folder or a disc image onto the window.
-- **Choose a disc image or game file**: pick any file of the game, or a disc image.
+- **Choose a disc image or game file**: pick any one of the game's three disc images, with the other two in the same folder (see *Starting*), or any file of an installed game.
 - **Add DRM-free program files**: pick a folder with the game's program without SafeDisc (`tin3_dxd.exe`, and `cw3220.dll` if the game's folder lacks it). *DRM-free* here means a program that has no SafeDisc copy protection in it. It is checked, and kept in a `discworld-noir-rust-program` folder beside the program. Shows *Added* once kept.
 - **Add DRM-free program archive**: the same from a zip or rar file. A zip is read by the port itself; a rar needs `bsdtar`, `unrar` or 7-Zip on your computer.
 
@@ -60,14 +60,15 @@ In the game, **F11** switches between fullscreen and a window, **F10** shows or 
 
 ## Supported versions
 
-The port needs *Discworld Noir* for Windows (Perfect Entertainment, 1999) and a copy of its program `tin3_dxd.exe` without SafeDisc protection, which the discs' own program isn't. The port runs the code of the program, so only these are taken:
+The port needs *Discworld Noir* for Windows (Perfect Entertainment, 1999) with its program `tin3_dxd.exe` in a copy without SafeDisc protection. A later release has such a program on its disc 1, so its three discs are all you need. The 1999 discs don't: add the program yourself. The port runs the code of the program, so only these are taken:
 
 | Version | Program | SHA-256 (first 8 digits) | Where it comes from |
 |---|---|---|---|
 | 1.0 (English, Italian, Spanish) | `tin3_dxd.exe` and `cw3220.dll` | `1cc182c6` and `c5b10d9b` | The retail discs or an installed game for the data, with the program added by the launcher's *Add DRM-free program files* or *Add DRM-free program archive* |
 | 1.0, with a fixed program | `dn.exe` | `8632d8b2` | The same, with that program beside the game or added |
+| 1.0, release without SafeDisc (French) | `tin3_dxd.exe` and `cw3220.dll` | `ae0bcdd0` and `c5b10d9b` | Its own three discs or an installed copy: nothing to add |
 
-The program the discs carry is a SafeDisc loader. The port doesn't take it and says so, naming the *Add DRM-free program files* row. Other languages (German) run on the same program, from the game's own language files: set the language in the game's Options, *Sound/Subtitles* menu.
+The program on the 1999 discs is a SafeDisc loader. The port doesn't take it and says so, naming the *Add DRM-free program files* row. One program serves every language (English, French, German, Italian, Spanish), with the language files of your copy. The game starts in the language your copy has; with several, choose one in the game's Options, *Sound/Subtitles* menu.
 
 To see your file's value, open a terminal in the folder and run `sha256sum tin3_dxd.exe` (Linux), `Get-FileHash tin3_dxd.exe` (Windows PowerShell) or `certutil -hashfile tin3_dxd.exe SHA256` (Windows Command Prompt).
 
@@ -75,12 +76,20 @@ Other releases of the program are refused with the reason. A file with the same 
 
 ## Starting
 
-In the launcher, pick your installed game's folder, any file in it, a disc image (`.iso`, `.bin` with `.cue`, or an Alcohol 120% `.mdf`), or a folder holding the three disc images, or drop it on the window. Then add the program without SafeDisc with *Add DRM-free program files* or *Add DRM-free program archive*, unless your game folder already has it.
+**Installing from disc images:**
+
+1. Put the images of **all three discs into one folder**: `.iso`, `.bin`, `.img` or Alcohol 120% `.mdf` files. `.cue` and `.ccd` files can stay beside them. Keep only one image of each disc there, so not two languages in one folder.
+2. In the launcher, use *Choose folder...* and pick **that folder**, or pick any one of the images in it. You can also drop either on the window. The launcher then shows *3 disc images*. If it shows a problem instead, *Start game* says what is missing.
+3. With the 1999 discs, add the program without SafeDisc (see below).
+4. Press *Start game*. The game is installed once (about 1.2 GB) and starts.
+
+In the launcher, pick your installed game's folder, any file in it, or the folder with the three disc images, or drop it on the window. Then add the program without SafeDisc with *Add DRM-free program files* or *Add DRM-free program archive*, unless your game folder or your disc 1 already has it (the launcher then says *Found: 1.0*).
 
 - **An installed game** runs where it is. A read-only folder (such as a mounted disc) is copied once into a `discworld-noir-rust-game` folder beside the program.
-- **A folder with the three disc images** is installed at *Start game* into `discworld-noir-rust-game` beside the program, as the game's own installer would (about 1.2 GB); the images are only read. A later start uses the installed copy.
+- **A folder with the three disc images** is installed at *Start game* into `discworld-noir-rust-game` beside the program, as the game's own installer would (about 1.2 GB); the images are only read. A later start uses the installed copy. Discs in another language than the installed copy get a folder of their own, such as `discworld-noir-rust-game-fr`, and the first copy keeps its saves.
 - **The original CD-ROMs, or mounted images, one after another**: put in or mount disc 1 and pick its drive (on Windows its drive letter, such as `D:\`). The launcher says *Found: 1.0, disc 1 of 3*. *Start game* copies disc 1, asks *Put disc 2 in a drive*, looks for it in every CD drive, and then does the same for disc 3. Escape stops it and keeps nothing. This is new: please tell us how it went, whether it worked or not and what the launcher said, in an issue with `discworld-noir-rust.log`.
 - **German**: the English install with the German files added (`german.idx`, `german.smp`, `german.txt`) shows the German texts and speech. A folder with images of the three German discs installs like the English one (images of the three discs as `.mdf` files were tried). The Compiware forum offers the German files as a patch: [Discworld Noir - German Patch](https://www.compiware-forum.de/downloads/file/962-discworld-noir-german-patch/).
+- **French**: a folder with images of the three French discs installs like the English one, with French texts, speech and pictures. The release without SafeDisc needs no program added.
 - **Saves** are in the game folder's `save` folder, as with the original, so saves of the original load too. If the disk is full, the game shows *Not saved: the disk is full*.
 
 ## What works
@@ -89,7 +98,7 @@ In the launcher, pick your installed game's folder, any file in it, a disc image
 - Speech, music and sound effects.
 - Saving and loading, and saves of the original.
 - Skipping the intro, cut scenes and conversations with Escape.
-- Installing from disc images and from a folder of them, and using an installed game.
+- Installing from a folder with the three disc images, and using an installed game.
 - Mouse, keyboard and controller.
 
 ### Controller
@@ -117,7 +126,7 @@ When the save screen's name field is open, A types the next number as the name (
 
 ## Known limits
 
-- The game's program without SafeDisc has to come from you (see *Supported versions*): the port doesn't take, unpack or remove the protection.
+- With the 1999 discs, the game's program without SafeDisc has to come from you (see *Supported versions*): the port doesn't take, unpack or remove the protection.
 - There is no anti-aliasing: the game draws its pictures on the processor at 640 x 480, so there are no 3D edges for the graphics card to smooth.
 - The controller has no buttons for the Home and End keys of the notebook and the bag (to go to the start and the end); the keyboard has them. The d-pad's up and down do the Page Up and Page Down scrolling.
 

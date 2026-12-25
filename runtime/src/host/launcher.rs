@@ -296,7 +296,8 @@ const ARCHIVE_ACTION: &str = "Choose zip/rar...";
 /// The page's title when the files can't be added.
 const PROGRAM_FAILED: &str = "Adding the program files";
 
-/// What the player picked or dropped, as the game's place: a disc image stays as it is, a
+/// What the player picked or dropped, as the game's place: a disc image stays as it is, unless
+/// it's one of the game's discs with the others beside it, which stands for their folder. A
 /// folder that holds only a disc image (a `.bin` and its `.cue`) stands for that image, and
 /// any other file, such as the game's program, stands for the folder it's in.
 fn game_place(game: &Game, picked: &str) -> String {
@@ -308,11 +309,16 @@ fn game_place(game: &Game, picked: &str) -> String {
             if let Some(drive) = loader::disc_drive(path).filter(|drive| loader::check_image(game, drive).is_ok() || loader::numbered_disc(drive).is_some()) {
                 return drive.display().to_string();
             }
-            if let Some(image) = disc::image_in(path).filter(|image| disc::Disc::open(image).is_ok()) {
-                return image.display().to_string();
+            if loader::disc_set(game, path).is_none() {
+                if let Some(image) = disc::image_in(path).filter(|image| disc::Disc::open(image).is_ok()) {
+                    return image.display().to_string();
+                }
             }
         }
         return picked.to_string();
+    }
+    if let Some(folder) = loader::set_folder(game, path) {
+        return folder.display().to_string();
     }
     if disc::is_image(path) && disc::Disc::open(path).is_ok() {
         return picked.to_string();
@@ -1182,7 +1188,7 @@ fn path_lines(path: &str) -> [String; 2] {
     [chars[..split].iter().collect(), chars[split..].iter().collect()]
 }
 
-fn absolute(folder: &str) -> String {
+pub(crate) fn absolute(folder: &str) -> String {
     let full = std::fs::canonicalize(folder).map_or(folder.to_string(), |path| path.display().to_string());
     // Windows gives the long-path form, which nobody types.
     full.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(full)
@@ -1278,7 +1284,11 @@ fn load(game: &Game, settings: &mut Settings, arguments_gave_folder: bool) {
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         match key.trim() {
-            "folder" if !arguments_gave_folder && !value.trim().is_empty() => settings.folder = saved_folder(value.trim()),
+            "folder" if !arguments_gave_folder && !value.trim().is_empty() => {
+                let saved = saved_folder(value.trim());
+                // Builds up to 0.6-beta saved one of the game's images as it was picked.
+                settings.folder = loader::set_folder(game, std::path::Path::new(&saved)).map_or(saved, |folder| folder.display().to_string());
+            }
             "scale" => settings.scale = value.trim().parse().unwrap_or(settings.scale).clamp(FIRST_SCALE, LAST_SCALE),
             "fullscreen" => settings.fullscreen = value.trim() == "1",
             "vsync" if !arguments_gave_vsync => settings.vsync = value.trim() != "0",

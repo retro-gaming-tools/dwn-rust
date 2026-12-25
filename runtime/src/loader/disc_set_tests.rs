@@ -26,7 +26,7 @@ fn record(name: &[u8], sector: usize, size: usize, flags: u8) -> Vec<u8> {
 }
 
 /// An ISO 9660 image of these files, each at the top or in one folder (`CD1/NAME`).
-fn iso(files: &[(&str, &str)]) -> Vec<u8> {
+pub(crate) fn iso(files: &[(&str, &str)]) -> Vec<u8> {
     let mut folders: Vec<&str> = Vec::new();
     for (path, _) in files {
         if let Some((folder, _)) = path.split_once('/') {
@@ -60,6 +60,38 @@ fn iso(files: &[(&str, &str)]) -> Vec<u8> {
         image[at..at + inside[number].len()].copy_from_slice(&inside[number]);
     }
     image[18 * SECTOR..18 * SECTOR + root.len()].copy_from_slice(&root);
+    image
+}
+
+/// The same image with the files only under their long (Joliet) names, two bytes a letter:
+/// the short names list one text file, as on the French release's disc 1.
+fn iso_with_long_names_only(files: &[(&str, &str)]) -> Vec<u8> {
+    let mut image = iso(files);
+    // The top folder's sector, and one for each folder in it.
+    let folders: std::collections::HashSet<&str> = files.iter().filter_map(|(path, _)| Some(path.split_once('/')?.0)).collect();
+    for sector in 18..19 + folders.len() {
+        let (mut wide, mut at) = (Vec::new(), sector * SECTOR);
+        while image[at] != 0 {
+            let old = &image[at..at + image[at] as usize];
+            let name: Vec<u8> = old[33..33 + old[32] as usize].iter().flat_map(|&letter| [0, letter]).collect();
+            let number = |place: usize| u32::from_le_bytes(old[place..place + 4].try_into().unwrap()) as usize;
+            wide.extend(record(&name, number(2), number(10), old[25]));
+            at += old.len();
+        }
+        image[sector * SECTOR..sector * SECTOR + wide.len()].copy_from_slice(&wide);
+    }
+    // The long names' descriptor follows the short names', whose top folder is a new sector.
+    let short = image.len() / SECTOR;
+    let descriptor = image[16 * SECTOR..17 * SECTOR].to_vec();
+    image[17 * SECTOR..18 * SECTOR].copy_from_slice(&descriptor);
+    image[17 * SECTOR] = 2;
+    image[17 * SECTOR + 88..17 * SECTOR + 91].copy_from_slice(b"%/E");
+    let top = record(&[0], short, SECTOR, 2);
+    image[16 * SECTOR + 156..16 * SECTOR + 156 + top.len()].copy_from_slice(&top);
+    let only = record(b"JOLIETCD.TXT;1", short + 1, 4, 0);
+    image.resize((short + 2) * SECTOR, 0);
+    image[short * SECTOR..short * SECTOR + only.len()].copy_from_slice(&only);
+    image[(short + 1) * SECTOR..(short + 1) * SECTOR + 4].copy_from_slice(b"text");
     image
 }
 
@@ -169,6 +201,30 @@ fn a_folder_of_all_the_discs_is_installed_as_the_list_says() {
 }
 
 #[test]
+fn a_disc_with_the_game_under_long_names_only_is_taken() {
+    let lab = Lab::new("long-names");
+    let first = [("TIN3_DXD.EXE", PROGRAM), ("CW3220.DLL", ENGINE), ("INSTALL.LST", LIST), ("CD1/SCENE.SCN", "scene one")];
+    let image = iso_with_long_names_only(&first);
+    std::fs::write(lab.images.join("DISC_1.iso"), &image).unwrap();
+    lab.disc_2();
+    lab.disc_3();
+    // The short names really have only the one file.
+    let mut disc = host::disc::Disc::open(&lab.images.join("DISC_1.iso")).unwrap();
+    assert_eq!(disc.files().iter().map(|entry| entry.path.clone()).collect::<Vec<_>>(), ["JOLIETCD.TXT"]);
+    let game = game();
+    assert_eq!(check_set(&game, &lab.images), Ok(3));
+    let installed = install_images(&game, &lab.images, &mut |_, _| {}).unwrap();
+    assert_eq!(check_files(&game, &installed), Ok(()));
+    assert_eq!(lab.read("cd1/scene.scn").as_deref(), Some("scene one"));
+    // An image of a whole game is unpacked by those names too.
+    std::fs::remove_dir_all(lab.installed()).unwrap();
+    let whole = [&first[..], &[("CD1/TITLE.SCN", "title two"), ("CD2/MOVIE.BMV", "movie two"), ("CD1/SPEECH.SMP", "speech three")]].concat();
+    std::fs::write(lab.root.join("whole.iso"), iso_with_long_names_only(&whole)).unwrap();
+    unpack_image(&game, &lab.root.join("whole.iso"), &mut |_, _| {}).unwrap();
+    assert_eq!(lab.read("CD1/SCENE.SCN").as_deref(), Some("scene one"));
+}
+
+#[test]
 fn a_missing_disc_is_named_and_nothing_is_installed() {
     let lab = Lab::new("missing");
     lab.disc_1(PROGRAM);
@@ -223,6 +279,98 @@ fn only_a_folder_without_the_game_and_with_images_is_a_set() {
     std::fs::write(lab.images.join("CW3220.DLL"), ENGINE).unwrap();
     assert!(disc_set(&game, &lab.images).is_none());
     let _: &Path = &lab.root;
+}
+
+#[test]
+fn one_image_of_the_set_stands_for_the_folder_with_all_of_them() {
+    let lab = Lab::new("one-of-set");
+    lab.disc_1(PROGRAM);
+    lab.disc_2();
+    lab.disc_3();
+    let game = game();
+    for name in ["DISC_1.iso", "DISC_2.iso", "DISC_3.iso"] {
+        assert_eq!(set_folder(&game, &lab.images.join(name)), Some(lab.images.clone()), "{name}");
+    }
+    // With a disc missing it's still the folder, whose check names the missing one.
+    std::fs::remove_file(lab.images.join("DISC_3.iso")).unwrap();
+    assert_eq!(set_folder(&game, &lab.images.join("DISC_1.iso")), Some(lab.images.clone()));
+    assert!(check_set(&game, &lab.images).unwrap_err().contains("Disc 3 is missing"));
+}
+
+#[test]
+fn one_image_alone_is_refused_and_not_unpacked_as_if_it_were_the_game() {
+    let lab = Lab::new("alone");
+    let game = game();
+    lab.disc_1(PROGRAM);
+    let first = lab.images.join("DISC_1.iso");
+    assert_eq!(set_folder(&game, &first), None);
+    assert_eq!(check_image(&game, &first), Err(ONE_DISC.to_string()));
+    assert!(unpack_image(&game, &first, &mut |_, _| {}).is_err());
+    assert!(!lab.installed().exists());
+    // An image of the whole installed game is fine alone.
+    let whole = [("TIN3_DXD.EXE", PROGRAM), ("CW3220.DLL", ENGINE), ("INSTALL.LST", LIST), ("CD1/SCENE.SCN", "scene one"), ("CD1/TITLE.SCN", "title two"), ("CD2/MOVIE.BMV", "movie two"), ("CD1/SPEECH.SMP", "speech three")];
+    lab.disc("WHOLE.iso", &whole);
+    assert_eq!(check_image(&game, &lab.images.join("WHOLE.iso")), Ok(String::new()));
+}
+
+#[test]
+fn two_images_of_one_disc_are_refused_and_not_mixed() {
+    let lab = Lab::new("twice");
+    let game = game();
+    lab.disc_1(PROGRAM);
+    lab.disc_2();
+    lab.disc_3();
+    // Such as another language's disc 2, which comes first by its name.
+    std::fs::copy(lab.images.join("DISC_2.iso"), lab.images.join("ANOTHER_2.iso")).unwrap();
+    assert_eq!(set_folder(&game, &lab.images.join("DISC_1.iso")), Some(lab.images.clone()));
+    let problem = check_set(&game, &lab.images).unwrap_err();
+    assert!(problem.contains("more than one image of disc 2"), "{problem}");
+    assert!(install_images(&game, &lab.images, &mut |_, _| {}).is_err());
+    assert!(!lab.installed().exists());
+}
+
+#[test]
+fn cue_sheets_beside_the_images_dont_hide_the_set() {
+    let lab = Lab::new("sheets");
+    let game = game();
+    lab.disc_1(PROGRAM);
+    lab.disc_2();
+    lab.disc_3();
+    for number in 1..=3 {
+        let name = format!("DISC_{number}");
+        std::fs::rename(lab.images.join(format!("{name}.iso")), lab.images.join(format!("{name}.bin"))).unwrap();
+        std::fs::write(lab.images.join(format!("{name}.cue")), format!("FILE \"{name}.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n")).unwrap();
+    }
+    assert_eq!(check_set(&game, &lab.images), Ok(3), "each disc counts once");
+    assert_eq!(set_folder(&game, &lab.images.join("DISC_1.cue")), Some(lab.images.clone()));
+    assert_eq!(set_folder(&game, &lab.images.join("DISC_2.bin")), Some(lab.images.clone()));
+    let installed = install_images(&game, &lab.images, &mut |_, _| {}).unwrap();
+    assert_eq!(check_files(&game, &installed), Ok(()));
+    assert_eq!(lab.read("cd1/speech.smp").as_deref(), Some("speech three"));
+}
+
+#[test]
+fn a_copy_with_one_discs_files_isnt_taken_for_the_install() {
+    let lab = Lab::new("one-disc-copy");
+    lab.disc_1(PROGRAM);
+    lab.disc_2();
+    lab.disc_3();
+    let game = game();
+    // As builds up to 0.6-beta left it after a start with disc 1's image: the disc's own names.
+    let copy = lab.installed();
+    std::fs::create_dir_all(copy.join("CD1")).unwrap();
+    for (name, contents) in [("TIN3_DXD.EXE", PROGRAM), ("CW3220.DLL", ENGINE), ("INSTALL.LST", LIST), ("CD1/SCENE.SCN", "scene one")] {
+        std::fs::write(copy.join(name), contents).unwrap();
+    }
+    let chosen = lab.images.display().to_string();
+    assert!(!prepared(&game, &chosen));
+    let problem = install_images(&game, &lab.images, &mut |_, _| {}).unwrap_err();
+    assert!(problem.contains("only one of the game's discs") && problem.contains("delete it"), "{problem}");
+    // Nothing of the player's is deleted for them; once it's gone, the install goes on.
+    assert!(copy.join("CD1/SCENE.SCN").exists());
+    std::fs::remove_dir_all(&copy).unwrap();
+    assert!(install_images(&game, &lab.images, &mut |_, _| {}).is_ok());
+    assert!(prepared(&game, &chosen));
 }
 
 #[test]
@@ -302,6 +450,63 @@ fn a_folder_of_images_runs_from_a_copy_and_is_prepared_once_installed() {
     let installed = playable_folder(&game, &chosen, &mut |_, _| {}, &mut |_| false).unwrap();
     assert!(prepared(&game, &chosen));
     assert_eq!(files_of(&game, &chosen), installed);
+}
+
+/// A folder of three images whose disc 1 has the texts of one language, which the list copies.
+fn language_set(lab: &Lab, name: &str, language: &str) -> PathBuf {
+    let folder = lab.images.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    let list = format!("{LIST}M1:CD1\\{language}.TXT > CD1\\{language}.TXT\n");
+    let texts = format!("CD1/{language}.TXT");
+    let first = [("TIN3_DXD.EXE", PROGRAM), ("CW3220.DLL", ENGINE), ("INSTALL.LST", list.as_str()), ("CD1/SCENE.SCN", "scene one"), (texts.as_str(), language)];
+    std::fs::write(folder.join("DISC_1.iso"), iso(&first)).unwrap();
+    std::fs::write(folder.join("DISC_2.iso"), iso(&[("CD2/TITLE.SCN", "title two"), ("CD2/MOVIE.BMV", "movie two")])).unwrap();
+    std::fs::write(folder.join("DISC_3.iso"), iso(&[("CD3/SPEECH.SMP", "speech three")])).unwrap();
+    folder
+}
+
+#[test]
+fn discs_in_another_language_are_installed_beside_the_copy_that_is_there() {
+    let lab = Lab::new("languages");
+    let game = game();
+    let play = |chosen: &Path| PathBuf::from(playable_folder(&game, &chosen.display().to_string(), &mut |_, _| {}, &mut |_| false).unwrap());
+    let ready = |chosen: &Path| prepared(&game, &chosen.display().to_string());
+    let (english, french) = (language_set(&lab, "english", "ENGLISH"), language_set(&lab, "french", "FRENCH"));
+    let first = play(&english);
+    assert_eq!(first, lab.installed());
+    std::fs::write(first.join("SAVE"), "progress").unwrap();
+
+    assert!(!ready(&french), "the English copy isn't the French discs'");
+    let second = play(&french);
+    assert_eq!(second, lab.beside.join(format!("{}-fr", own_folder_name())));
+    assert_eq!(std::fs::read_to_string(second.join("cd1/french.txt")).unwrap(), "FRENCH");
+    assert!(!second.join("cd1/english.txt").exists());
+
+    // Each keeps its own from now on, and the first one's saves are left alone.
+    assert!(ready(&english) && ready(&french));
+    assert_eq!((play(&english), play(&french)), (first.clone(), second.clone()));
+    assert_eq!(files_of(&game, &french.display().to_string()), second.display().to_string());
+    assert_eq!(std::fs::read_to_string(first.join("SAVE")).unwrap(), "progress");
+
+    // With the images deleted, each choice still starts its own copy.
+    std::fs::remove_dir_all(&english).unwrap();
+    std::fs::remove_dir_all(&french).unwrap();
+    assert_eq!((play(&french), play(&english)), (second, first));
+}
+
+#[test]
+fn a_drives_first_disc_in_another_language_is_installed_beside_the_copy_that_is_there() {
+    let lab = Lab::new("drive-languages");
+    let game = game();
+    let install = |folder: &Path| {
+        let others = vec![folder.join("DISC_2.iso"), folder.join("DISC_3.iso")];
+        PathBuf::from(install_from_places(&game, &folder.join("DISC_1.iso"), &image_number, &|| others.clone(), &mut |_, _| {}, &mut |_| false).unwrap())
+    };
+    let (english, french) = (language_set(&lab, "english", "ENGLISH"), language_set(&lab, "french", "FRENCH"));
+    assert_eq!(install(&english), lab.installed());
+    let second = install(&french);
+    assert_eq!(second, lab.beside.join(format!("{}-fr", own_folder_name())));
+    assert_eq!((install(&english), install(&french)), (lab.installed(), second));
 }
 
 // The discs of a drive: images stand in for the drives, and "putting a disc in" changes which

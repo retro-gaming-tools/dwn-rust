@@ -96,7 +96,15 @@ const FIXED_PROGRAMS: &[&str] = &["8632d8b2ad158e8ef01c284ccf7f51b1b43b4d026d7eb
 /// file is SafeDisc's loader or missing.
 const FIXED_NAME: (&str, &str) = ("tin3_dxd.exe", "dn.exe");
 
+/// Programs of other releases, by their SHA-256, that have been tried and so need no warning:
+/// the one on the French disc 1 of August 2000, which has no SafeDisc. It is the translated
+/// program without the 20 bytes SafeDisc left in that one's header (`development.md`).
+const RELEASED_PROGRAMS: &[&str] = &["ae0bcdd0d083f5682d42e11e3046a9ecb4b0b2ac2807cb0dca2703966568ead0"];
+
 fn fit_code(module: &Module, data: &[u8], found: &str) -> Fit {
+    if RELEASED_PROGRAMS.contains(&found) && module.file.eq_ignore_ascii_case(FIXED_NAME.0) {
+        return Fit::Supported;
+    }
     fit_code_among(module, data, found, FIXED_PROGRAMS)
 }
 
@@ -162,12 +170,88 @@ fn image_root(game: &Game, files: &[host::disc::Entry]) -> Option<String> {
 /// Checks a disc image as `check_files` checks a folder, with a reason short
 /// enough for the launcher. Gives where on the disc the game is.
 pub(crate) fn check_image(game: &Game, image: &std::path::Path) -> Result<String, String> {
+    if one_of_several(image) {
+        return Err(ONE_DISC.to_string());
+    }
     image_fit(game, image).map(|(root, _)| root)
+}
+
+/// What the player reads who chose one image whose neighbours aren't the game's other discs.
+const ONE_DISC: &str = "This is only one of the game's discs, and the game needs all of them. Put the images of all its discs into one folder, with no other images in it, and choose that folder.";
+
+/// Whether most of the files the installer copies from the discs other than `own` are missing
+/// among `there` (lower case with `/`). Disc 1 itself holds 50 of the 137, an install all of
+/// them (the French and English releases, 2026-12-25), so one that's there says nothing.
+fn lacks_other_discs(items: &[install_list::Item], own: u32, there: &std::collections::HashSet<String>) -> bool {
+    let others: Vec<bool> = items.iter().filter(|item| item.disc != own).map(|item| there.contains(&item.to)).collect();
+    others.iter().filter(|&&found| found).count() * 2 < others.len()
+}
+
+/// Whether an image is one disc of a game that comes on several, so that it's no use alone:
+/// unpacked by itself it passed for the game, which then stopped for want of its speech
+/// (found 2026-12-25). An image of a whole installed game isn't one.
+fn one_of_several(image: &std::path::Path) -> bool {
+    if host::disc::is_drive(image) {
+        return false;
+    }
+    let Ok(mut disc) = open_long_names(image) else { return false };
+    let files = disc.files();
+    let Some(number) = disc_number(&files) else { return false };
+    match install_items(&mut disc) {
+        Ok((items, _)) => lacks_other_discs(&items, number, &files.iter().map(|entry| entry.path.replace('\\', "/").to_lowercase()).collect()),
+        Err(_) => number != 1,
+    }
+}
+
+/// The folder that stands for a chosen image which is one of the game's discs, when others
+/// are beside it: the game is installed from all of them. What's wrong with the folder, such
+/// as a missing disc, `check_set` says.
+pub(crate) fn set_folder(game: &Game, image: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !image.is_file() || !host::disc::is_image(image) || !one_of_several(image) {
+        return None;
+    }
+    let folder = image.parent().map(|folder| if folder.as_os_str().is_empty() { std::path::Path::new(".") } else { folder })?;
+    let discs = disc_set(game, folder)?;
+    discs.iter().any(|(number, _)| *number != discs[0].0).then(|| folder.to_path_buf())
+}
+
+/// Whether a folder holds the files of disc 1 alone, as builds up to 0.6-beta unpacked a
+/// single image: it has the game's program, but it's no install.
+fn one_disc_only(folder: &std::path::Path) -> bool {
+    let Some(list) = find_file(&folder.display().to_string(), "install.lst") else { return false };
+    let Ok(text) = std::fs::read(list) else { return false };
+    let names = |folder: &std::path::Path| -> Vec<std::path::PathBuf> { std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).collect() };
+    let lower = |path: &std::path::Path| path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    // The install has its files at the top and in `cdN` folders, one level down.
+    let mut there = std::collections::HashSet::new();
+    for path in names(folder) {
+        if path.is_dir() {
+            there.extend(names(&path).iter().map(|file| format!("{}/{}", lower(&path), lower(file))));
+        } else {
+            there.insert(lower(&path));
+        }
+    }
+    lacks_other_discs(&install_list::parse(&String::from_utf8_lossy(&text)), 1, &there)
+}
+
+/// Why a folder can't take the game's files: something else is there already.
+fn in_the_way(target: &std::path::Path) -> String {
+    let holds = if one_disc_only(target) { "it holds the files of only one of the game's discs, from an earlier start with a single disc image" } else { "it holds other files" };
+    format!("{} is in the way: {holds}. Move or delete it.", target.display())
+}
+
+/// Opens a disc by its long names, as Windows shows it. The French release's disc 1 has the
+/// game only there: its short names list a single `JOLIETCD.TXT`, and the disc was refused
+/// (found 2026-12-24). A disc without long names is listed by its short ones.
+fn open_long_names(place: &std::path::Path) -> Result<host::disc::Disc, String> {
+    let mut disc = host::disc::Disc::open(place)?;
+    disc.use_long_names();
+    Ok(disc)
 }
 
 /// `check_image`, also telling whether the disc holds a release nobody tried.
 fn image_fit(game: &Game, image: &std::path::Path) -> Result<(String, bool), String> {
-    let mut disc = host::disc::Disc::open(image).map_err(|_| "Not a disc image this can read".to_string())?;
+    let mut disc = open_long_names(image).map_err(|_| "Not a disc image this can read".to_string())?;
     let files = disc.files();
     // The count tells a disc of something else from an image that couldn't be
     // read: that one has no files at all.
@@ -217,13 +301,68 @@ pub(crate) fn own_folder_name() -> String {
     format!("{}-game", host::launcher::program_name())
 }
 
-/// Where a disc's files go under `base`, and whether they're there already: the port's own
-/// folder, or a `game` that `holds` them, which stays in use, with its saves.
-fn game_copy(base: &std::path::Path, holds: impl Fn(&std::path::Path) -> bool) -> (std::path::PathBuf, bool) {
+/// The folder for a disc in `languages` when the port's own folder has the game in others,
+/// such as `<program>-game-fr`.
+fn language_folder_name(languages: &[&str]) -> String {
+    format!("{}-{}", own_folder_name(), languages.join("-").to_lowercase())
+}
+
+/// Whether a copy with the languages `has` serves a disc in the languages `wanted`. A disc
+/// or a copy whose languages can't be told is taken as it is.
+fn serves(has: &[&str], wanted: &[&str]) -> bool {
+    has.is_empty() || wanted.iter().all(|language| has.contains(language))
+}
+
+/// Where the files of a disc in the languages `wanted` go under `base`, and whether they're
+/// there already: the port's own folder, or a `game`, which stays in use, with its saves. A
+/// copy in another language is left alone, and the disc gets a folder of its own (before
+/// 2026-12-24 that copy started, whatever disc was chosen). `game_in` gives the languages of
+/// the game in a folder, or none if the game isn't there.
+fn game_copy(base: &std::path::Path, wanted: &[&str], game_in: impl Fn(&std::path::Path) -> Option<Vec<&'static str>>) -> (std::path::PathBuf, bool) {
     let own = base.join(own_folder_name());
-    match [own.clone(), base.join(PLAIN_FOLDER)].into_iter().find(|folder| holds(folder)) {
-        Some(copy) => (copy, true),
+    let mut places = vec![own.clone(), base.join(PLAIN_FOLDER)];
+    if !wanted.is_empty() {
+        places.push(base.join(language_folder_name(wanted)));
+    }
+    if let Some(copy) = places.iter().find(|folder| game_in(folder).is_some_and(|has| serves(&has, wanted))) {
+        return (copy.clone(), true);
+    }
+    match game_in(&own) {
+        Some(_) => (base.join(language_folder_name(wanted)), false),
         None => (own, false),
+    }
+}
+
+/// The languages of the game in a folder, or none if the game isn't there.
+fn game_languages(game: &Game, folder: &std::path::Path) -> Option<Vec<&'static str>> {
+    (check_files(game, &folder.display().to_string()).is_ok() && !one_disc_only(folder)).then(|| host::noir::codes_in(folder))
+}
+
+/// The languages of the files an install list puts in the game folder.
+fn list_languages(items: &[install_list::Item]) -> Vec<&'static str> {
+    host::noir::codes_among(&items.iter().map(|item| item.to.clone()).collect::<Vec<_>>())
+}
+
+/// The languages of a disc image or a drive: of what its install list copies when it has one,
+/// else of its files.
+fn disc_languages(place: &std::path::Path) -> Vec<&'static str> {
+    let Ok(mut disc) = open_long_names(place) else { return Vec::new() };
+    if let Ok((items, _)) = install_items(&mut disc) {
+        return list_languages(&items);
+    }
+    host::noir::codes_among(&disc.files().iter().map(|entry| entry.path.replace('\\', "/").to_lowercase()).collect::<Vec<_>>())
+}
+
+/// The languages of what the player chose, or none when they can't be told, such as for a
+/// disc that's gone or a later disc of the game.
+fn chosen_languages(game: &Game, chosen: &str) -> Vec<&'static str> {
+    let path = std::path::Path::new(chosen);
+    if host::disc::is_image(path) {
+        return disc_languages(path);
+    }
+    match disc_set(game, path) {
+        Some(discs) => discs.iter().find(|(number, _)| *number == 1).map(|(_, first)| disc_languages(first)).unwrap_or_default(),
+        None => host::noir::codes_in(path),
     }
 }
 
@@ -234,12 +373,12 @@ pub(crate) fn unpack_image(game: &Game, image: &std::path::Path, progress: &mut 
     let root = check_image(game, image)?;
     let inside = |target: &std::path::Path| target.join(root.trim_end_matches('/')).display().to_string();
     let base = host::launcher::files_folder().unwrap_or_default();
-    let (target, done) = game_copy(&base, |folder| check_files(game, &inside(folder)).is_ok());
+    let (target, done) = game_copy(&base, &disc_languages(image), |folder| game_languages(game, std::path::Path::new(&inside(folder))));
     if !done {
         if target.exists() {
-            return Err(format!("{} is in the way: it holds other files. Move or delete it.", target.display()));
+            return Err(in_the_way(&target));
         }
-        host::disc::unpack(image, &target, progress)?;
+        host::disc::unpack_disc(open_long_names(image)?, &target, progress, &mut |_| Ok(()))?;
     }
     Ok(inside(&target))
 }
@@ -258,7 +397,7 @@ pub(crate) fn copy_read_only(game: &Game, folder: &str, progress: &mut dyn FnMut
         return Ok(folder.to_string());
     }
     let base = host::launcher::files_folder().unwrap_or_default();
-    let (target, done) = game_copy(&base, |copy| check_files(game, &copy.display().to_string()).is_ok());
+    let (target, done) = game_copy(&base, &host::noir::codes_in(path), |copy| game_languages(game, copy));
     let copy = target.display().to_string();
     if done {
         return Ok(copy);
@@ -283,30 +422,34 @@ fn disc_number(files: &[host::disc::Entry]) -> Option<u32> {
     counts.into_iter().max_by_key(|&(number, count)| (count, number)).map(|(number, _)| number)
 }
 
-/// The images in a folder that are discs of a game with numbered discs, by number.
+/// The images in a folder that are discs of a game with numbered discs, by number. A sheet
+/// (`.cue`, `.ccd`) isn't counted beside the data file it names, which is an image itself.
 fn discs_in(folder: &std::path::Path) -> Vec<(u32, std::path::PathBuf)> {
     let mut images: Vec<std::path::PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| host::disc::is_image(path)).collect();
     images.sort();
-    images
+    let discs: Vec<(u32, std::path::PathBuf)> = images
         .into_iter()
         .filter_map(|path| {
-            let mut disc = host::disc::Disc::open(&path).ok()?;
-            disc.use_long_names();
+            let mut disc = open_long_names(&path).ok()?;
             let number = disc_number(&disc.files())?;
             Some((number, path))
         })
-        .collect()
+        .collect();
+    let sheet = |path: &std::path::Path| path.extension().is_some_and(|end| end.eq_ignore_ascii_case("cue") || end.eq_ignore_ascii_case("ccd"));
+    let data: std::collections::HashSet<u32> = discs.iter().filter(|(_, path)| !sheet(path)).map(|(number, _)| *number).collect();
+    discs.into_iter().filter(|(number, path)| !sheet(path) || !data.contains(number)).collect()
 }
 
 /// The discs of a folder that holds the game's disc images (the three images of a 3-CD game,
-/// with no `.cue` sheet that would stand for one of them), by number: the game folder is made
-/// from them as the game's installer would (`install_images`). Not a game folder itself.
+/// with or without their `.cue` sheets), by number: the game folder is made from them as the
+/// game's installer would (`install_images`). Not a game folder itself, nor one with a single
+/// disc, which stands for that image.
 pub(crate) fn disc_set(game: &Game, folder: &std::path::Path) -> Option<Vec<(u32, std::path::PathBuf)>> {
-    if !folder.is_dir() || host::disc::image_in(folder).is_some() || check_files(game, &folder.display().to_string()).is_ok() {
+    if !folder.is_dir() || check_files(game, &folder.display().to_string()).is_ok() {
         return None;
     }
     let discs = discs_in(folder);
-    (!discs.is_empty()).then_some(discs)
+    (discs.len() > 1 || (!discs.is_empty() && host::disc::image_in(folder).is_none())).then_some(discs)
 }
 
 /// The installer's file list on disc 1 (`INSTALL.LST`) and the discs it copies from.
@@ -323,13 +466,17 @@ fn install_items(disc: &mut host::disc::Disc) -> Result<(Vec<install_list::Item>
 }
 
 /// What a folder of disc images gives the installer: its file list, from disc 1's
-/// `INSTALL.LST`, and the discs. Refuses a folder that lacks a disc the list copies from, or
-/// whose disc 1's program isn't one this port takes (the message of `check_image`).
+/// `INSTALL.LST`, and the discs. Refuses a folder that lacks a disc the list copies from, that
+/// has one twice (two languages would be mixed), or whose disc 1's program isn't one this port
+/// takes (the message of `check_image`).
 fn read_set(game: &Game, folder: &std::path::Path) -> Result<(Vec<install_list::Item>, Vec<(u32, std::path::PathBuf)>), String> {
     let discs = disc_set(game, folder).ok_or("This folder holds no disc images of the game")?;
+    let mut known = std::collections::HashSet::new();
+    if let Some((number, _)) = discs.iter().find(|(number, _)| !known.insert(*number)) {
+        return Err(format!("This folder holds more than one image of disc {number}, such as in two languages. Keep one image of each disc in it."));
+    }
     let first = discs.iter().find(|(number, _)| *number == 1).map(|(_, path)| path.clone()).ok_or("Disc 1 is missing from this folder")?;
-    let mut disc = host::disc::Disc::open(&first)?;
-    disc.use_long_names();
+    let mut disc = open_long_names(&first)?;
     let (items, needed) = install_items(&mut disc)?;
     let missing: Vec<String> = needed.iter().filter(|number| !discs.iter().any(|(have, _)| have == *number)).map(|number| number.to_string()).collect();
     if !missing.is_empty() {
@@ -354,12 +501,12 @@ pub(crate) fn check_set(game: &Game, folder: &std::path::Path) -> Result<usize, 
 pub(crate) fn install_images(game: &Game, folder: &std::path::Path, progress: &mut dyn FnMut(u64, u64)) -> Result<String, String> {
     let (items, discs) = read_set(game, folder)?;
     let base = host::launcher::files_folder().unwrap_or_default();
-    let (target, done) = game_copy(&base, |copy| check_files(game, &copy.display().to_string()).is_ok());
+    let (target, done) = game_copy(&base, &list_languages(&items), |copy| game_languages(game, copy));
     if done {
         return Ok(target.display().to_string());
     }
     if target.exists() {
-        return Err(format!("{} is in the way: it holds other files. Move or delete it.", target.display()));
+        return Err(in_the_way(&target));
     }
     let mut opened: HashMap<u32, Opened> = HashMap::new();
     for (number, path) in &discs {
@@ -375,8 +522,7 @@ pub(crate) fn install_images(game: &Game, folder: &std::path::Path, progress: &m
 type Opened = (host::disc::Disc, HashMap<String, host::disc::Entry>);
 
 fn open_disc(path: &std::path::Path) -> Result<Opened, String> {
-    let mut disc = host::disc::Disc::open(path)?;
-    disc.use_long_names();
+    let mut disc = open_long_names(path)?;
     let names = disc.files().into_iter().map(|entry| (entry.path.to_lowercase().replace('\\', "/"), entry)).collect();
     Ok((disc, names))
 }
@@ -444,8 +590,7 @@ pub(crate) fn numbered_disc(drive: &std::path::Path) -> Option<u32> {
     if !host::disc::is_drive(drive) {
         return None;
     }
-    let mut disc = host::disc::Disc::open(drive).ok()?;
-    disc.use_long_names();
+    let mut disc = open_long_names(drive).ok()?;
     disc_number(&disc.files())
 }
 
@@ -462,8 +607,7 @@ fn read_drive_set(game: &Game, drive: &std::path::Path, number_in: &dyn Fn(&std:
     if number != 1 {
         return Err(format!("This is disc {number}. Put disc 1 in the drive: the install starts with it and asks for the other discs."));
     }
-    let mut disc = host::disc::Disc::open(drive)?;
-    disc.use_long_names();
+    let mut disc = open_long_names(drive)?;
     let found = install_items(&mut disc)?;
     image_fit(game, drive)?;
     Ok(found)
@@ -515,13 +659,13 @@ fn install_from_places(
     ask: &mut dyn FnMut(u32) -> bool,
 ) -> Result<String, String> {
     let base = host::launcher::files_folder().unwrap_or_default();
-    let (target, done) = game_copy(&base, |copy| check_files(game, &copy.display().to_string()).is_ok());
+    let (target, done) = game_copy(&base, &disc_languages(first), |copy| game_languages(game, copy));
     if done {
         return Ok(target.display().to_string());
     }
     let (items, _) = read_drive_set(game, first, number_in)?;
     if target.exists() {
-        return Err(format!("{} is in the way: it holds other files. Move or delete it.", target.display()));
+        return Err(in_the_way(&target));
     }
     install_plan(&target, &plan(&items), None, &mut |number| find_disc(number, first, number_in, drives, ask), progress)?;
     Ok(target.display().to_string())
@@ -530,16 +674,51 @@ fn install_from_places(
 /// How far down a disc's copy is searched for the game, since a disc can hold it in a folder.
 const COPY_DEPTH: usize = 2;
 
-/// The copy this port made of a disc, found without reading the disc: where it unpacks or
-/// copies to, and the folders in there.
-fn kept_copy(game: &Game) -> Option<String> {
+/// The file in a copy that names what the player chose when it was last started from there.
+const COPIED_FROM: &str = "copied-from.txt";
+
+/// The copies of the game this port made of discs: where it unpacks or copies to, and the
+/// folders in there.
+fn kept_copies(game: &Game) -> Vec<String> {
     let base = host::launcher::files_folder().unwrap_or_default();
-    [own_folder_name(), PLAIN_FOLDER.to_string()].iter().find_map(|name| game_inside(game, &base.join(name), COPY_DEPTH))
+    let start = format!("{}-", own_folder_name());
+    let mut others: Vec<String> = std::fs::read_dir(if base.as_os_str().is_empty() { std::path::Path::new(".") } else { &base })
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(&start) && !name.ends_with(".installing"))
+        .collect();
+    others.sort();
+    let mut names = vec![own_folder_name(), PLAIN_FOLDER.to_string()];
+    names.extend(others);
+    names.iter().filter_map(|name| game_inside(game, &base.join(name), COPY_DEPTH)).collect()
+}
+
+/// The copy this port made of what the player chose: one in its languages. When those can't
+/// be told, since the disc is gone or a later one is in the drive, the copy last started from
+/// that place, else the first.
+fn kept_copy(game: &Game, chosen: &str) -> Option<String> {
+    let copies = kept_copies(game);
+    if copies.is_empty() {
+        return None;
+    }
+    let wanted = chosen_languages(game, chosen);
+    if !wanted.is_empty() {
+        return copies.into_iter().find(|copy| serves(&host::noir::codes_in(std::path::Path::new(copy)), &wanted));
+    }
+    let started = |copy: &String| {
+        let note = std::path::Path::new(copy).join(COPIED_FROM);
+        let from = std::fs::read_to_string(&note).ok()?;
+        (from == chosen).then(|| std::fs::metadata(&note).and_then(|meta| meta.modified()).ok()).flatten()
+    };
+    let last = copies.iter().filter_map(|copy| Some((started(copy)?, copy))).max_by_key(|(when, _)| *when).map(|(_, copy)| copy.clone());
+    last.or_else(|| copies.into_iter().next())
 }
 
 fn game_inside(game: &Game, folder: &std::path::Path, deeper: usize) -> Option<String> {
     let text = folder.display().to_string();
-    if find_file(&text, game.modules.first()?.file).is_some() && check_files(game, &text).is_ok() {
+    if find_file(&text, game.modules.first()?.file).is_some() && check_files(game, &text).is_ok() && !one_disc_only(folder) {
         return Some(text);
     }
     if deeper == 0 {
@@ -570,18 +749,18 @@ fn runs_from_a_copy(game: &Game, chosen: &str) -> bool {
 
 /// The copy that runs for a choice that's gone, such as a disc taken out again.
 pub(crate) fn stand_in(game: &Game, chosen: &str) -> Option<String> {
-    (gone(chosen) || later_disc_in(chosen)).then(|| kept_copy(game)).flatten()
+    (gone(chosen) || later_disc_in(chosen)).then(|| kept_copy(game, chosen)).flatten()
 }
 
-/// The folder holding the files the game would run from, without writing anything or reading
-/// a disc: a disc's copy once it's made, else the chosen place.
+/// The folder holding the files the game would run from, without writing anything: a disc's
+/// copy once it's made, else the chosen place.
 pub(crate) fn files_of(game: &Game, chosen: &str) -> String {
-    runs_from_a_copy(game, chosen).then(|| kept_copy(game)).flatten().unwrap_or_else(|| chosen.to_string())
+    runs_from_a_copy(game, chosen).then(|| kept_copy(game, chosen)).flatten().unwrap_or_else(|| chosen.to_string())
 }
 
 /// Whether nothing is left to unpack or copy before the game starts from `chosen`.
 pub(crate) fn prepared(game: &Game, chosen: &str) -> bool {
-    !runs_from_a_copy(game, chosen) || kept_copy(game).is_some()
+    !runs_from_a_copy(game, chosen) || kept_copy(game, chosen).is_some()
 }
 
 /// The folder the game runs in for what the player chose, unpacking a disc image or copying a
@@ -591,7 +770,7 @@ pub(crate) fn playable_folder(game: &Game, chosen: &str, progress: &mut dyn FnMu
         return Ok(copy);
     }
     let path = std::path::Path::new(chosen);
-    if numbered_disc(path).is_some() {
+    let folder = if numbered_disc(path).is_some() {
         // The discs of a drive: the game's files are on several of them.
         install_from_drive(game, path, progress, ask)
     } else if host::disc::is_image(path) {
@@ -600,7 +779,12 @@ pub(crate) fn playable_folder(game: &Game, chosen: &str, progress: &mut dyn FnMu
         install_images(game, path, progress)
     } else {
         copy_read_only(game, chosen, progress)
+    }?;
+    if folder != chosen {
+        // For when the disc is gone, as the settings name it. Without the note the first copy runs.
+        let _ = std::fs::write(std::path::Path::new(&folder).join(COPIED_FROM), host::launcher::absolute(chosen));
     }
+    Ok(folder)
 }
 
 pub struct Game {
@@ -675,7 +859,7 @@ mod install_list;
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
-mod disc_set_tests;
+pub(crate) mod disc_set_tests;
 #[cfg(test)]
 mod fit_tests;
 #[cfg(test)]
@@ -1022,7 +1206,8 @@ fn start(game: &'static Game, folder: String, switches: Vec<bool>, mods: Vec<usi
     cpu.host.icon = game.icon;
     cpu.host.music = game.music;
     cpu.host.cd = game.cd;
-    cpu.host.registry = host::registry::Registry::load(&cpu.host.folder, game.registry);
+    let start_values = host::noir::start_registry(game.registry, &cpu.host.folder);
+    cpu.host.registry = host::registry::Registry::load(&cpu.host.folder, &start_values);
     cpu.host.mod_choices = game.mods.iter().zip(mods).map(|(row, chosen)| (row.file, chosen)).collect();
     let entry = images[0].1.entry;
     let order = start_order(&images);
@@ -1285,8 +1470,12 @@ pub fn run(game: &'static Game) {
             folder = drive.display().to_string();
         }
     }
+    // One of the game's disc images stands for the folder it's in with the others.
+    if let Some(set) = set_folder(game, std::path::Path::new(&folder)) {
+        folder = set.display().to_string();
+    }
     // A folder that holds only a disc image stands for that image.
-    if std::path::Path::new(&folder).is_dir() && check_files(game, &folder).is_err() {
+    if std::path::Path::new(&folder).is_dir() && check_files(game, &folder).is_err() && disc_set(game, std::path::Path::new(&folder)).is_none() {
         if let Some(image) = host::disc::image_in(std::path::Path::new(&folder)) {
             folder = image.display().to_string();
         }

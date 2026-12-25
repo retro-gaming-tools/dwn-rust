@@ -52,6 +52,21 @@ impl Player {
         Player { game, root, beside, _list: list }
     }
 
+    /// The three discs of a game in one folder, each a `.bin` with its `.cue`; returns the
+    /// folder. The discs hold folders, so their images come from the loader's tests.
+    fn three_discs(&self) -> PathBuf {
+        let list = "M1:GAME.EXE > GAME.EXE\nM1:ENGINE.DLL > ENGINE.DLL\nM1:INSTALL.LST > INSTALL.LST\nF1:CD1\\A > CD1\\A\nF2:CD2\\B > CD1\\B\nF3:CD3\\C > CD1\\C\n";
+        let folder = self.root.join("three");
+        std::fs::create_dir_all(&folder).unwrap();
+        let discs: [&[(&str, &str)]; 3] = [&[FILES[0], FILES[1], ("INSTALL.LST", list), ("CD1/A", "a")], &[("CD2/B", "b")], &[("CD3/C", "c")]];
+        for (at, files) in discs.iter().enumerate() {
+            let name = format!("DISC_{}", at + 1);
+            std::fs::write(folder.join(format!("{name}.bin")), loader::disc_set_tests::iso(files)).unwrap();
+            std::fs::write(folder.join(format!("{name}.cue")), format!("FILE \"{name}.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n")).unwrap();
+        }
+        folder
+    }
+
     /// A folder with a `.cue` and the ISO 9660 `.bin` it names; returns the `.cue`.
     fn disc(&self, name: &str, files: &[(&str, &str)]) -> PathBuf {
         const SECTOR: usize = 2048;
@@ -231,6 +246,41 @@ fn every_way_of_picking_is_what_gets_saved() {
         player.start(&settings);
         assert_eq!(Path::new(&player.next_launch().folder), real(&chosen));
     }
+}
+
+#[test]
+fn any_of_the_three_discs_images_or_their_folder_installs_the_whole_game() {
+    let player = Player::new("three-discs");
+    let folder = player.three_discs();
+    for picked in [folder.clone(), folder.join("DISC_1.bin"), folder.join("DISC_1.cue"), folder.join("DISC_3.bin")] {
+        let mut settings = player.settings();
+        assert!(player.pick(&mut settings, &picked), "{}", picked.display());
+        assert_eq!(Path::new(&settings.folder), folder);
+        assert!(folder_status(&player.game, &settings.folder).0.contains("3 disc images"));
+        let runs = player.start(&settings);
+        assert_eq!(std::fs::read_to_string(runs.join("cd1/c")).unwrap(), "c");
+        assert_eq!(Path::new(&player.next_launch().folder), real(&folder));
+        std::fs::remove_dir_all(runs).unwrap();
+    }
+    // As 0.6-beta saved a picked image: it now means the folder too.
+    std::fs::write(player.beside.join(settings_file()), format!("{SETTINGS_HEADER}folder={}\n", folder.join("DISC_1.bin").display())).unwrap();
+    assert_eq!(Path::new(&player.next_launch().folder), folder);
+}
+
+#[test]
+fn one_disc_without_the_others_is_a_problem_with_what_to_do() {
+    let player = Player::new("one-disc");
+    let folder = player.three_discs();
+    for name in ["DISC_2.bin", "DISC_2.cue", "DISC_3.bin", "DISC_3.cue"] {
+        std::fs::remove_file(folder.join(name)).unwrap();
+    }
+    for picked in [folder.join("DISC_1.bin"), folder.clone()] {
+        let mut settings = player.settings();
+        assert!(!player.pick(&mut settings, &picked), "{}", picked.display());
+        assert!(problem_text(&player.game, &settings.folder).unwrap().contains("images of all its discs into one folder"));
+        assert!(prepare_start(&player.game, &settings.folder, &mut |_, _| {}, &mut |_| false).is_err());
+    }
+    assert!(!player.own_folder().exists());
 }
 
 #[test]

@@ -35,14 +35,33 @@ fn a_port_unpacks_into_a_folder_named_after_its_program() {
     let own = own_folder_name();
     assert_eq!(own, format!("{}-game", crate::host::launcher::program_name()));
     // Nothing there yet, or only another port's `game`: this port's own folder, to be filled.
-    assert_eq!(game_copy(beside, |_| false), (beside.join(own), false));
+    assert_eq!(game_copy(beside, &["FR"], |_| None), (beside.join(own), false));
 }
 
 #[test]
 fn a_copy_stays_in_use_where_it_is() {
     let beside = Path::new("beside");
     // An earlier build's `game`, or one filled by hand, with its saves.
-    assert_eq!(game_copy(beside, |folder| folder == beside.join("game")), (beside.join("game"), true));
+    assert_eq!(game_copy(beside, &["EN"], |folder| (folder == beside.join("game")).then(|| vec!["EN"])), (beside.join("game"), true));
     // The port's own folder comes first when both hold the game.
-    assert_eq!(game_copy(beside, |_| true), (beside.join(own_folder_name()), true));
+    assert_eq!(game_copy(beside, &["EN"], |_| Some(vec!["EN"])), (beside.join(own_folder_name()), true));
+    // So does one whose language, or whose disc's, can't be told.
+    assert_eq!(game_copy(beside, &[], |_| Some(vec!["EN"])), (beside.join(own_folder_name()), true));
+    assert_eq!(game_copy(beside, &["FR"], |_| Some(Vec::new())), (beside.join(own_folder_name()), true));
+}
+
+#[test]
+fn a_disc_in_another_language_gets_a_folder_of_its_own() {
+    let beside = Path::new("beside");
+    let (own, french) = (beside.join(own_folder_name()), beside.join(format!("{}-fr", own_folder_name())));
+    let english = |folder: &Path| (folder == own).then(|| vec!["EN"]);
+    assert_eq!(game_copy(beside, &["FR"], english), (french.clone(), false));
+    // Once made, it's the French disc's, and the English one keeps its own.
+    let both = |folder: &Path| if folder == french { Some(vec!["FR"]) } else { english(folder) };
+    assert_eq!(game_copy(beside, &["FR"], both), (french.clone(), true));
+    assert_eq!(game_copy(beside, &["EN"], both), (own.clone(), true));
+    // A copy with that language added serves its disc too.
+    assert_eq!(game_copy(beside, &["DE"], |folder| (folder == own).then(|| vec!["EN", "DE"])), (own.clone(), true));
+    // An older `game` in another language leaves the port's own folder free.
+    assert_eq!(game_copy(beside, &["FR"], |folder| (folder == beside.join("game")).then(|| vec!["EN"])), (own.clone(), false));
 }

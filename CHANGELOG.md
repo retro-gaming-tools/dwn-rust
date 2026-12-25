@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7-beta (2026-12-25)
+
+- The French version works, with French texts, speech and pictures: put the images of its three discs in one folder.
+- The later release of the game without SafeDisc on its disc 1 needs no program added: its three discs are enough. The 1999 discs still need the program without SafeDisc from you.
+- A game with files for only one language starts in that language, the pictures with writing on them included.
+- Discs in another language than the installed game get a folder of their own, such as `discworld-noir-rust-game-fr`. Before, the port ignored them and started the installed game. The installed game and its saves stay as they are.
+- You can pick any one of the three disc images in the launcher, with the other two in the same folder. `.cue` and `.ccd` files can stay beside them. If a disc is missing, the launcher says so.
+- Lines that were now and then missing from `discworld-noir-rust.log` are written.
+
 ## 0.6-beta (2026-12-23)
 
 - A new scaling, *Enhanced*, with clearer text and outlines (AMD's FidelityFX Super Resolution 1). It is the default now. If you played 0.5-beta, your saved choice stays, usually *Smooth*: change *Scaling* on the launcher's *Graphics* tab, or press F8 in the game.

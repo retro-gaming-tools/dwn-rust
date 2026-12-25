@@ -435,3 +435,14 @@ fn the_release_the_module_names_is_supported_without_reading_it() {
     assert_eq!(fit(&module, b"", "aaaa"), Fit::Supported);
     assert_ne!(fit(&module, b"", "cccc"), Fit::Supported);
 }
+
+#[test]
+fn the_unprotected_release_is_supported_with_no_warning() {
+    // The program on the French disc 1 of August 2000: the same code, another header.
+    let found = "ae0bcdd0d083f5682d42e11e3046a9ecb4b0b2ac2807cb0dca2703966568ead0";
+    let program_module = Module { file: "tin3_dxd.exe", ..translated(&program()) };
+    assert_eq!(fit(&program_module, b"", found), Fit::Supported);
+    // Only as the game's program, not as its DLL.
+    let dll = Module { file: "cw3220.dll", ..translated(&program()) };
+    assert_ne!(fit(&dll, b"", found), Fit::Supported);
+}

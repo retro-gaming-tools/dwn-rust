@@ -2,7 +2,7 @@
   "name": "discworld-noir",
   "title": "Discworld Noir",
   "needs": "Discworld Noir for Windows (1999, 3 CDs), an installed copy, with its program tin3_dxd.exe without SafeDisc protection, or with Loma's fixed dn.exe beside it",
-  "recompVersion": "0.6-beta",
+  "recompVersion": "0.7-beta",
   "recompRepo": "retro-gaming-tools/dwn-rust",
   "recompCommand": "C:\\GAME\\tin3_dxd.exe",
   "recompPatches": [

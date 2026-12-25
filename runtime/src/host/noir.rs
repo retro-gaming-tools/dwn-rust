@@ -403,20 +403,69 @@ const TEXTS: &[(&str, &str)] = &[("english.txt", "EN"), ("german.txt", "DE"), ("
 /// The folder of disc 1's files, which an installed copy and the disc both have.
 const FIRST_DISC: &str = "cd1";
 
+/// The short names of the languages whose texts are among these file names.
+fn language_codes(files: &[String]) -> Vec<&'static str> {
+    let has = |wanted: &str| files.iter().any(|file| file.eq_ignore_ascii_case(wanted));
+    TEXTS.iter().filter(|(file, _)| has(file)).map(|(_, short)| *short).collect()
+}
+
+/// The languages of a disc, from the paths of its files (or of the files its installer puts
+/// in the game folder), lower case with `/`: those whose texts are in a `cd1` folder.
+pub(crate) fn codes_among(paths: &[String]) -> Vec<&'static str> {
+    let names: Vec<String> = paths
+        .iter()
+        .filter_map(|path| {
+            let (folder, name) = path.rsplit_once('/')?;
+            (folder.rsplit('/').next() == Some(FIRST_DISC)).then(|| name.to_string())
+        })
+        .collect();
+    language_codes(&names)
+}
+
+/// The short names of the languages a game folder has texts for.
+pub(crate) fn codes_in(folder: &std::path::Path) -> Vec<&'static str> {
+    language_codes(&first_disc_files(folder))
+}
+
 /// The languages among these file names, such as ` (EN, DE)`, or "" for none.
 fn languages(files: &[String]) -> String {
-    let has = |wanted: &str| files.iter().any(|file| file.eq_ignore_ascii_case(wanted));
-    let found: Vec<&str> = TEXTS.iter().filter(|(file, _)| has(file)).map(|(_, short)| *short).collect();
+    let found = language_codes(files);
     if found.is_empty() { String::new() } else { format!(" ({})", found.join(", ")) }
+}
+
+/// The names of the files in a game folder's `cd1`, where each language's texts are.
+fn first_disc_files(folder: &std::path::Path) -> Vec<String> {
+    let names = |place: &std::path::Path| -> Vec<std::fs::DirEntry> { std::fs::read_dir(place).map(|files| files.flatten().collect()).unwrap_or_default() };
+    let Some(disc) = names(folder).into_iter().find(|entry| entry.file_name().eq_ignore_ascii_case(FIRST_DISC)) else { return Vec::new() };
+    names(&disc.path()).iter().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()
 }
 
 /// The languages a game folder has texts for, for the launcher's "Found:" line. One program
 /// serves every release, so its version says nothing about the language.
 pub(crate) fn languages_in(folder: &std::path::Path) -> String {
-    let names = |place: &std::path::Path| -> Vec<std::fs::DirEntry> { std::fs::read_dir(place).map(|files| files.flatten().collect()).unwrap_or_default() };
-    let Some(disc) = names(folder).into_iter().find(|entry| entry.file_name().eq_ignore_ascii_case(FIRST_DISC)) else { return String::new() };
-    let files: Vec<String> = names(&disc.path()).iter().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
-    languages(&files)
+    languages(&first_disc_files(folder))
+}
+
+/// The end of the registry value that picks the game's language by its name, such as `French`.
+const LANGUAGE_VALUE: &str = "\\language";
+
+/// The language a copy with these files starts in: `chosen` when it has that language's texts
+/// or none at all, else the first it has. As the registry names it, which is any case.
+fn start_language<'a>(chosen: &'a str, files: &[String]) -> &'a str {
+    let has = |wanted: &str| files.iter().any(|file| file.eq_ignore_ascii_case(wanted));
+    if has(&format!("{chosen}.txt")) {
+        return chosen;
+    }
+    TEXTS.iter().find(|(file, _)| has(file)).and_then(|(file, _)| file.strip_suffix(".txt")).unwrap_or(chosen)
+}
+
+/// The registry values the game starts with in `folder`. The game's installer wrote the
+/// disc's language there. Without the right one, the game finds the texts and the speech of
+/// the language it has by itself, but takes the pictures with writing on them (the loading
+/// screens, the notebook's clues) in English, which every release installs.
+pub(crate) fn start_registry(values: &'static [(&'static str, &'static str)], folder: &std::path::Path) -> Vec<(&'static str, &'static str)> {
+    let files = first_disc_files(folder);
+    values.iter().map(|&(name, value)| if name.to_lowercase().ends_with(LANGUAGE_VALUE) { (name, start_language(value, &files)) } else { (name, value) }).collect()
 }
 
 #[cfg(test)]
@@ -431,6 +480,33 @@ mod tests {
         let all = super::languages(&super::TEXTS.iter().map(|(file, _)| file.to_string()).collect::<Vec<_>>());
         assert!(format!("Found: 1.0{all}").len() <= 36);
         assert_eq!(super::languages_in(std::path::Path::new("/no such folder")), "");
+    }
+
+    #[test]
+    fn a_copy_starts_in_the_language_it_has() {
+        const VALUES: &[(&str, &str)] = &[("SOFTWARE\\Maker\\Game\\Install Type", "Full"), ("SOFTWARE\\Maker\\Game\\Language", "English")];
+        let root = std::env::temp_dir().join(format!("recomp-language-test-{}", std::process::id()));
+        // Every release has the pictures of all languages, and the texts of its own.
+        let started = |name: &str, texts: &[&str]| {
+            let disc = root.join(name).join("CD1");
+            std::fs::create_dir_all(&disc).unwrap();
+            for file in ["ENGLISH.SCN", "FRENCH.SCN", "GERMAN.SCN"].iter().chain(texts) {
+                std::fs::write(disc.join(file), b"").unwrap();
+            }
+            let values = super::start_registry(VALUES, &root.join(name));
+            assert_eq!(values[0], VALUES[0]);
+            assert_eq!(values.len(), 2);
+            values[1].1.to_lowercase()
+        };
+        let french = started("french", &["FRENCH.TXT"]);
+        let german = started("german", &["german.txt"]);
+        let english = started("english", &["SPANISH.TXT", "ITALIAN.TXT", "ENGLISH.TXT"]);
+        let both = started("both", &["german.txt", "english.txt"]);
+        let none = started("none", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!([french, german, english, both, none], ["french", "german", "english", "english", "english"]);
+        // No folder yet: the values as they are.
+        assert_eq!(super::start_registry(VALUES, std::path::Path::new("/no such folder")), VALUES);
     }
 
     use super::{days_from_civil, dos_to_file_time, file_time_to_dos, memory_region, Region, FILETIME_1970, MEM_IMAGE, MEM_PRIVATE};
