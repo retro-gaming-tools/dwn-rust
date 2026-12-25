@@ -67,6 +67,7 @@ The port needs *Discworld Noir* for Windows (Perfect Entertainment, 1999) with i
 | 1.0 (English, Italian, Spanish) | `tin3_dxd.exe` and `cw3220.dll` | `1cc182c6` and `c5b10d9b` | The retail discs or an installed game for the data, with the program added by the launcher's *Add DRM-free program files* or *Add DRM-free program archive* |
 | 1.0, with a fixed program | `dn.exe` | `8632d8b2` | The same, with that program beside the game or added |
 | 1.0, release without SafeDisc (French) | `tin3_dxd.exe` and `cw3220.dll` | `ae0bcdd0` and `c5b10d9b` | Its own three discs or an installed copy: nothing to add |
+| 1.0, with a CD patch | `tin3_dxd.exe` and `cw3220.dll` | `f5a56e81`, `0c16d1aa` or `99af232a`, and `c5b10d9b` | An installed copy whose program was changed to run without the CD. The port uses the program without that change; your file stays as it is |
 
 The program on the 1999 discs is a SafeDisc loader. The port doesn't take it and says so, naming the *Add DRM-free program files* row. One program serves every language (English, French, German, Italian, Spanish), with the language files of your copy. The game starts in the language your copy has; with several, choose one in the game's Options, *Sound/Subtitles* menu.
 

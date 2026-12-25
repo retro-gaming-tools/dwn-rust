@@ -102,7 +102,7 @@ const FIXED_NAME: (&str, &str) = ("tin3_dxd.exe", "dn.exe");
 const RELEASED_PROGRAMS: &[&str] = &["ae0bcdd0d083f5682d42e11e3046a9ecb4b0b2ac2807cb0dca2703966568ead0"];
 
 fn fit_code(module: &Module, data: &[u8], found: &str) -> Fit {
-    if RELEASED_PROGRAMS.contains(&found) && module.file.eq_ignore_ascii_case(FIXED_NAME.0) {
+    if module.file.eq_ignore_ascii_case(FIXED_NAME.0) && (RELEASED_PROGRAMS.contains(&found) || patched::original(data).is_some()) {
         return Fit::Supported;
     }
     fit_code_among(module, data, found, FIXED_PROGRAMS)
@@ -856,6 +856,7 @@ fn report_crashes(title: &'static str) {
 mod archive;
 mod drives;
 mod install_list;
+mod patched;
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
@@ -1103,6 +1104,8 @@ fn load_images(modules: &[Module], folder: &str) -> Vec<(String, pe::Image)> {
         .map(|module| {
             let path = find_program(folder, module.file).unwrap_or_else(|| panic!("{} is missing from {folder}", module.file));
             let file = std::fs::read(path).expect("a game file can't be read");
+            // A CD patch's changes are taken off in memory: the data is the game's own.
+            let file = patched::original(&file).unwrap_or(file);
             let mut image = pe::Image::parse(&file).expect("a game file isn't a 32-bit Windows program");
             image.rebase(module.base);
             // Other modules import it by its name alone, whatever folder it's in.

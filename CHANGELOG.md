@@ -3,11 +3,14 @@
 ## 0.7-beta (2026-12-25)
 
 - The French version works, with French texts, speech and pictures: put the images of its three discs in one folder.
+- Installed copies whose `tin3_dxd.exe` was changed to run without the CD work too, such as the French one from issue #1. The port refused them as a different version. Your files stay as they are.
 - The later release of the game without SafeDisc on its disc 1 needs no program added: its three discs are enough. The 1999 discs still need the program without SafeDisc from you.
 - A game with files for only one language starts in that language, the pictures with writing on them included.
 - Discs in another language than the installed game get a folder of their own, such as `discworld-noir-rust-game-fr`. Before, the port ignored them and started the installed game. The installed game and its saves stay as they are.
 - You can pick any one of the three disc images in the launcher, with the other two in the same folder. `.cue` and `.ccd` files can stay beside them. If a disc is missing, the launcher says so.
 - Lines that were now and then missing from `discworld-noir-rust.log` are written.
+
+Thanks to willow3100 for asking for the French version and sharing the details of their copy, and to k1yr5 for helping in issue #1.
 
 ## 0.6-beta (2026-12-23)
 
