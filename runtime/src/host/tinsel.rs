@@ -24,8 +24,9 @@
 //! record's old fiber, if any, unwinds and ends.
 //!
 //! The fibers all run the game's first guest thread (`threads::is_main`), so
-//! Windows calls from them behave as on the main thread; the OpenGL context
-//! and the x87 state go with the turn. Record layout: `docs/formats.md`.
+//! Windows calls from them behave as on the main thread; the x87 state goes with
+//! the turn, and the OpenGL context only when a fiber draws (video.rs). Record
+//! layout: `docs/formats.md`.
 
 use super::threads::{sibling, Carried};
 use crate::cpu::Cpu;
@@ -218,25 +219,29 @@ fn switch(cpu: &mut Cpu, mut guard: MutexGuard<'static, Option<Fibers>>, target:
     }
     let fibers = guard.as_mut().unwrap();
     fibers.fpu = Some(Fpu::take(cpu));
-    super::video::gl_release();
     fibers.active = target;
     SWITCH.notify_all();
     loop {
         let fibers = guard.as_mut().unwrap();
         if fibers.ending.remove(&me) {
             drop(guard);
+            super::video::gl_release();
             std::panic::resume_unwind(Box::new(Ended));
         }
         if fibers.active == me {
             break;
         }
         guard = SWITCH.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
+        super::video::gl_give();
     }
     if let Some(fpu) = guard.as_ref().unwrap().fpu {
         fpu.give(cpu);
     }
-    drop(guard);
-    super::video::gl_acquire();
+}
+
+/// Wakes the fibers that wait for their turn, for the one that has the OpenGL context.
+pub fn wake_waiting() {
+    SWITCH.notify_all();
 }
 
 /// Starts a fiber for a new process: at the saved eip, on its own stack, with
@@ -277,7 +282,6 @@ fn start_fiber(cpu: &mut Cpu, fibers: &mut Fibers, process: Process) -> u64 {
             fpu.give(&mut cpu);
         }
         drop(guard);
-        super::video::gl_acquire();
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // The process's code is entered as the longjmp enters it: esp at
             // the stack top, whose word stands as its return address.

@@ -1,5 +1,11 @@
 //! Sound: DirectSound buffers and CD music, mixed in software and sent to SDL3.
 //! Time decides how much to mix, so buffers finish with or without a device.
+//!
+//! The mixer has a thread of its own, so that sound plays on while the game is
+//! busy, as DirectSound's did: until 2026-12-25 it only ran when the game asked
+//! for messages, and each pause of the game longer than what the device had
+//! waiting (46 ms) silenced everything (GitHub dwn-rust #2). The game's calls
+//! and the thread share the `Mixer` behind a lock.
 
 use crate::cpu::{Cpu, GuestFn};
 use crate::host::{ddraw, table};
@@ -7,6 +13,7 @@ use crate::sys;
 use lewton::inside_ogg::OggStreamReader;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_int, c_void};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 const DS_OK: u32 = 0;
@@ -17,6 +24,17 @@ const MAX_MIX_SECONDS: f64 = 0.25;
 const CUSHION: usize = 2048;
 /// With this many frames waiting at the device, new sound is dropped.
 const MOST_QUEUED: usize = 4 * CUSHION;
+/// How often the mixer's thread makes sound.
+const ROUND: Duration = Duration::from_millis(5);
+/// How long the mixer goes on by itself while the game gives no sign of life. The
+/// game's streams are written about a second ahead; past that, a looping buffer would
+/// repeat what it played before, so a longer pause (a scene loading) is silent and the
+/// sound goes on where it was.
+const ALONE: Duration = Duration::from_millis(500);
+/// A pause of the game worth a line in the log: longer than what the device has waiting.
+const PAUSE: Duration = Duration::from_millis(46);
+/// At most this many lines about pauses, and about a dry device, in one run's log.
+const MOST_LINES: u32 = 20;
 const FORMAT_F32: u32 = 0x8120;
 const PLAYBACK_DEVICE: u32 = 0xffff_ffff;
 const INIT_AUDIO: u32 = 0x10;
@@ -61,39 +79,89 @@ struct Music {
     last_track: u32,
 }
 
-pub struct Audio {
+/// The guest's memory, for reading samples from the mixer's thread. The game may write
+/// a buffer at the same moment, as it could under DirectSound's own mixer.
+#[derive(Clone, Copy)]
+struct Samples(*const u8);
+
+// The guest's memory stays mapped until the program ends.
+unsafe impl Send for Samples {}
+
+impl Samples {
+    fn of(cpu: &Cpu) -> Samples {
+        Samples(cpu.memory)
+    }
+    fn r8(self, at: u32) -> u8 {
+        unsafe { self.0.add(at as usize).read_volatile() }
+    }
+    fn r16(self, at: u32) -> u16 {
+        u16::from_le_bytes([self.r8(at), self.r8(at.wrapping_add(1))])
+    }
+}
+
+/// What the game's calls and the mixer's thread share.
+struct Mixer {
+    /// Known since the game's first call.
+    samples: Samples,
     buffers: HashMap<u32, Buffer>,
-    /// Buffers freed since the start, for the heap log line.
-    freed: u64,
-    device_vtable: u32,
-    buffer_vtable: u32,
     stream: Pointer,
     put_data: Option<unsafe extern "C" fn(Pointer, *const c_void, c_int) -> bool>,
     /// The bytes put and not yet taken by the device.
     queued: Option<unsafe extern "C" fn(Pointer) -> c_int>,
     last_mix: Instant,
+    /// When the game last asked for messages, or played or stopped a sound.
+    game_seen: Instant,
     music: Option<Music>,
+    /// A CD track that has ended, with the last one to play: the game's thread starts
+    /// the next or tells the game.
+    track_over: Option<(u32, u32)>,
     /// The loudest sample since the last `audio` script step, for headless checks.
-    pub peak: f32,
-    pub peak_music: f32,
+    peak: f32,
+    peak_music: f32,
     /// The CD line's volume in the mixer, from 0 to `MIXER_MAXIMUM`, which
     /// scales the music as it did the CD's output.
     music_volume: u32,
     /// The script's `sound-record`: the stereo mix (sounds and music), as the
     /// device gets it, also with no device.
     recording: Option<Recording>,
+    /// Lines written so far about pauses of the game, and about a dry device.
+    pauses: u32,
+    dry: u32,
+}
+
+// The device's stream is SDL's, which any thread may feed.
+unsafe impl Send for Mixer {}
+
+pub struct Audio {
+    mixer: Arc<Mutex<Mixer>>,
+    /// Buffers freed since the start, for the heap log line.
+    freed: u64,
+    device_vtable: u32,
+    buffer_vtable: u32,
 }
 
 impl Audio {
+    /// The mixer's state. Held only for a moment, and never across a call into the game.
+    fn mixer(&self) -> MutexGuard<'_, Mixer> {
+        self.mixer.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// For the heap log line: the sound buffers and the guest memory of their samples.
     pub fn held(&self) -> String {
-        let bytes: u64 = self.buffers.values().filter(|b| b.data != 0).map(|b| b.size as u64).sum();
-        format!("{} sound buffers ({} MiB; {} freed so far)", self.buffers.len(), bytes >> 20, self.freed)
+        let mixer = self.mixer();
+        let bytes: u64 = mixer.buffers.values().filter(|b| b.data != 0).map(|b| b.size as u64).sum();
+        format!("{} sound buffers ({} MiB; {} freed so far)", mixer.buffers.len(), bytes >> 20, self.freed)
+    }
+
+    /// The loudest sample and the loudest of the music since the last call.
+    pub fn take_peaks(&self) -> (f32, f32) {
+        let mut mixer = self.mixer();
+        (std::mem::take(&mut mixer.peak), std::mem::take(&mut mixer.peak_music))
     }
 
     /// The script's `sound-record:NAME`: records the stereo mix from now on.
     pub(crate) fn record(&mut self, path: &std::path::Path) -> std::io::Result<()> {
-        self.recording = Some(Recording::create(path)?);
+        self.mixer().recording = Some(Recording::create(path)?);
         Ok(())
     }
 }
@@ -141,7 +209,7 @@ fn wav_header(bytes: u32) -> Vec<u8> {
 
 /// One reference more to a buffer; 1 for one not known (made by nobody here).
 fn add_ref_buffer(cpu: &mut Cpu, this: u32) -> u32 {
-    match cpu.host.audio.buffers.get_mut(&this) {
+    match cpu.host.audio.mixer().buffers.get_mut(&this) {
         Some(buffer) => {
             buffer.references += 1;
             buffer.references
@@ -155,13 +223,15 @@ fn add_ref_buffer(cpu: &mut Cpu, this: u32) -> u32 {
 /// every buffer's samples stayed on the game's heap (Drakan's copy: 241 buffers,
 /// 13 MiB, after some level loads).
 fn release_buffer(cpu: &mut Cpu, this: u32) -> u32 {
-    let audio = &mut cpu.host.audio;
-    let Some(buffer) = audio.buffers.get_mut(&this) else { return 0 };
+    let mut mixer = cpu.host.audio.mixer();
+    let Some(buffer) = mixer.buffers.get_mut(&this) else { return 0 };
     buffer.references = buffer.references.saturating_sub(1);
     let left = buffer.references;
     if left == 0 {
-        let removed = audio.buffers.remove(&this).unwrap();
-        audio.freed += 1;
+        // Out of the mixer's sight before its samples are given back.
+        let removed = mixer.buffers.remove(&this).unwrap();
+        drop(mixer);
+        cpu.host.audio.freed += 1;
         if removed.data != 0 {
             cpu.release(removed.data);
         }
@@ -172,22 +242,66 @@ fn release_buffer(cpu: &mut Cpu, this: u32) -> u32 {
 
 impl Default for Audio {
     fn default() -> Audio {
-        Audio {
+        Audio { mixer: Arc::new(Mutex::new(Mixer::new())), freed: 0, device_vtable: 0, buffer_vtable: 0 }
+    }
+}
+
+impl Mixer {
+    fn new() -> Mixer {
+        Mixer {
+            samples: Samples(std::ptr::null()),
             buffers: HashMap::new(),
-            freed: 0,
-            device_vtable: 0,
-            buffer_vtable: 0,
             stream: std::ptr::null_mut(),
             put_data: None,
             queued: None,
             last_mix: Instant::now(),
+            game_seen: Instant::now(),
             music: None,
+            track_over: None,
             peak: 0.0,
             peak_music: 0.0,
             // A game that never sets it plays its music as loud as the CD was.
             music_volume: MIXER_MAXIMUM,
             recording: None,
+            pauses: 0,
+            dry: 0,
         }
+    }
+
+    fn buffer(&mut self, at: u32) -> &mut Buffer {
+        self.buffers.entry(at).or_default()
+    }
+
+    /// The game's own round, before a buffer starts, stops or moves and at every look for
+    /// messages: the mix is up to now, and the game is alive.
+    fn catch_up(&mut self, samples: Samples, now: Instant) {
+        self.samples = samples;
+        let pause = now.saturating_duration_since(self.game_seen);
+        if pause > PAUSE && self.pauses < MOST_LINES && self.buffers.values().any(|buffer| buffer.playing) {
+            self.pauses += 1;
+            crate::runlog::line(&format!("sound: the game stood still for {} ms", pause.as_millis()));
+        }
+        self.game_seen = now;
+        self.round(now);
+    }
+
+    /// The thread's round. A game that has been still for too long gets silence, and its
+    /// sounds stay where they are.
+    fn round_alone(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.game_seen) > ALONE {
+            self.last_mix = now;
+        } else {
+            self.round(now);
+        }
+    }
+}
+
+/// The mixer's thread. It ends when the game's sound state is gone.
+fn run_alone(mixer: Weak<Mutex<Mixer>>) {
+    while let Some(shared) = mixer.upgrade() {
+        shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).round_alone(Instant::now());
+        drop(shared);
+        std::thread::sleep(ROUND);
     }
 }
 
@@ -197,11 +311,12 @@ macro_rules! method {
     };
 }
 
-fn buffer_mut<'a>(cpu: &'a mut Cpu, at: u32) -> &'a mut Buffer {
-    cpu.host.audio.buffers.entry(at).or_default()
+/// A copy of a buffer's state as it is now.
+fn buffer_now(cpu: &Cpu, at: u32) -> Buffer {
+    *cpu.host.audio.mixer().buffer(at)
 }
 
-fn open_stream(audio: &mut Audio) {
+fn open_stream(audio: &mut Mixer) {
     if std::env::var_os("RECOMP_HEADLESS").is_some() {
         return;
     }
@@ -224,8 +339,26 @@ fn open_stream(audio: &mut Audio) {
             audio.stream = stream;
             audio.put_data = Some(std::mem::transmute(find("SDL_PutAudioStreamData")));
             audio.queued = Some(std::mem::transmute(find("SDL_GetAudioStreamQueued")));
+            log_device(stream, &find);
         }
     }
+}
+
+/// Which driver plays the sound, at what rate, and how much it takes at once: for reports of
+/// gaps or delays.
+unsafe fn log_device(stream: Pointer, find: &dyn Fn(&str) -> Pointer) {
+    let (driver, device_of, format_of) = (find("SDL_GetCurrentAudioDriver"), find("SDL_GetAudioStreamDevice"), find("SDL_GetAudioDeviceFormat"));
+    if driver.is_null() || device_of.is_null() || format_of.is_null() {
+        return;
+    }
+    let driver: unsafe extern "C" fn() -> *const std::ffi::c_char = std::mem::transmute(driver);
+    let device_of: unsafe extern "C" fn(Pointer) -> u32 = std::mem::transmute(device_of);
+    let format_of: unsafe extern "C" fn(u32, *mut [c_int; 3], *mut c_int) -> bool = std::mem::transmute(format_of);
+    let name = driver();
+    let name = if name.is_null() { "unknown".into() } else { std::ffi::CStr::from_ptr(name).to_string_lossy() };
+    let (mut spec, mut frames) = ([0; 3], 0);
+    format_of(device_of(stream), &mut spec, &mut frames);
+    crate::runlog::line(&format!("sound: driver {name}, {} channels at {} Hz, {frames} frames at a time", spec[1], spec[2]));
 }
 
 fn create_buffer(cpu: &mut Cpu) -> u32 {
@@ -247,7 +380,7 @@ fn create_buffer(cpu: &mut Cpu) -> u32 {
     }
     let vtable = cpu.host.audio.buffer_vtable;
     let at = ddraw::object(cpu, vtable);
-    *buffer_mut(cpu, at) = Buffer { data, size, channels, bits, frequency: rate as f64, references: 1, ..Buffer::default() };
+    *cpu.host.audio.mixer().buffer(at) = Buffer { data, size, channels, bits, frequency: rate as f64, references: 1, ..Buffer::default() };
     cpu.w32(out, at);
     DS_OK
 }
@@ -255,7 +388,7 @@ fn create_buffer(cpu: &mut Cpu) -> u32 {
 fn lock(cpu: &mut Cpu) -> u32 {
     let (this, offset, wanted, first, first_size, second, second_size) =
         (cpu.arg(0), cpu.arg(1), cpu.arg(2), cpu.arg(3), cpu.arg(4), cpu.arg(5), cpu.arg(6));
-    let buffer = *buffer_mut(cpu, this);
+    let buffer = buffer_now(cpu, this);
     let wanted = wanted.min(buffer.size);
     let offset = offset % buffer.size.max(1);
     let run = wanted.min(buffer.size - offset);
@@ -288,17 +421,17 @@ fn build_tables(cpu: &mut Cpu) {
     buffer.extend([
         method!(0x10, 3, |cpu| {
             let (this, play, write) = (cpu.arg(0), cpu.arg(1), cpu.arg(2));
-            let at = reported_position(buffer_mut(cpu, this));
+            let at = reported_position(&buffer_now(cpu, this));
             if play != 0 { cpu.w32(play, at); }
             if write != 0 { cpu.w32(write, at); }
             DS_OK
         }),
-        method!(0x18, 2, |cpu| { let (this, at) = (cpu.arg(0), cpu.arg(1)); let value = buffer_mut(cpu, this).volume as i32 as u32; cpu.w32(at, value); DS_OK }),
-        method!(0x1c, 2, |cpu| { let (this, at) = (cpu.arg(0), cpu.arg(1)); let value = buffer_mut(cpu, this).pan as i32 as u32; cpu.w32(at, value); DS_OK }),
-        method!(0x20, 2, |cpu| { let (this, at) = (cpu.arg(0), cpu.arg(1)); let value = buffer_mut(cpu, this).frequency as u32; cpu.w32(at, value); DS_OK }),
+        method!(0x18, 2, |cpu| { let (this, at) = (cpu.arg(0), cpu.arg(1)); let value = buffer_now(cpu, this).volume as i32 as u32; cpu.w32(at, value); DS_OK }),
+        method!(0x1c, 2, |cpu| { let (this, at) = (cpu.arg(0), cpu.arg(1)); let value = buffer_now(cpu, this).pan as i32 as u32; cpu.w32(at, value); DS_OK }),
+        method!(0x20, 2, |cpu| { let (this, at) = (cpu.arg(0), cpu.arg(1)); let value = buffer_now(cpu, this).frequency as u32; cpu.w32(at, value); DS_OK }),
         method!(0x24, 2, |cpu| {
             let (this, at) = (cpu.arg(0), cpu.arg(1));
-            let buffer = *buffer_mut(cpu, this);
+            let buffer = buffer_now(cpu, this);
             let status = if buffer.playing { STATUS_PLAYING | if buffer.looping { STATUS_LOOPING } else { 0 } } else { 0 };
             cpu.w32(at, status);
             DS_OK
@@ -311,20 +444,34 @@ fn build_tables(cpu: &mut Cpu) {
         }),
         method!(0x34, 2, |cpu| {
             let (this, at) = (cpu.arg(0), cpu.arg(1));
-            pump(cpu);
-            buffer_mut(cpu, this).position = at as f64;
+            let samples = Samples::of(cpu);
+            let mut mixer = cpu.host.audio.mixer();
+            mixer.catch_up(samples, Instant::now());
+            mixer.buffer(this).position = at as f64;
             DS_OK
         }),
-        method!(0x3c, 2, |cpu| { let (this, value) = (cpu.arg(0), cpu.arg(1) as i32); buffer_mut(cpu, this).volume = value as f64; DS_OK }),
-        method!(0x40, 2, |cpu| { let (this, value) = (cpu.arg(0), cpu.arg(1) as i32); buffer_mut(cpu, this).pan = value as f64; DS_OK }),
-        method!(0x44, 2, |cpu| { let (this, value) = (cpu.arg(0), cpu.arg(1)); if value != 0 { buffer_mut(cpu, this).frequency = value as f64; } DS_OK }),
+        method!(0x3c, 2, |cpu| { let (this, value) = (cpu.arg(0), cpu.arg(1) as i32); cpu.host.audio.mixer().buffer(this).volume = value as f64; DS_OK }),
+        method!(0x40, 2, |cpu| { let (this, value) = (cpu.arg(0), cpu.arg(1) as i32); cpu.host.audio.mixer().buffer(this).pan = value as f64; DS_OK }),
+        method!(0x44, 2, |cpu| { let (this, value) = (cpu.arg(0), cpu.arg(1)); if value != 0 { cpu.host.audio.mixer().buffer(this).frequency = value as f64; } DS_OK }),
         method!(0x48, 1, |cpu| { let this = cpu.arg(0); stop(cpu, this); DS_OK }),
         method!(0x4c, 5, |_cpu| { DS_OK }),
         method!(0x50, 1, |_cpu| { DS_OK }),
     ]);
     cpu.host.audio.device_vtable = ddraw::build_vtable(cpu, "IDirectSound", 11, &device);
     cpu.host.audio.buffer_vtable = ddraw::build_vtable(cpu, "IDirectSoundBuffer", 21, &buffer);
-    open_stream(&mut cpu.host.audio);
+    let samples = Samples::of(cpu);
+    {
+        let mut mixer = cpu.host.audio.mixer();
+        mixer.samples = samples;
+        open_stream(&mut mixer);
+    }
+    // The unit tests make their rounds themselves.
+    if !cfg!(test) {
+        let mixer = Arc::downgrade(&cpu.host.audio.mixer);
+        if let Err(error) = std::thread::Builder::new().name("sound".into()).spawn(move || run_alone(mixer)) {
+            crate::runlog::line(&format!("sound: no thread for the mixer ({error}); sound pauses when the game does"));
+        }
+    }
 }
 
 /// The buffer's `Play`. The mix is brought up to now first: the game can be
@@ -336,8 +483,10 @@ fn build_tables(cpu: &mut Cpu) {
 /// then silence while the position crossed the empty rest of the buffer, and
 /// only after the wrap played in order, a second and a half late.
 fn play(cpu: &mut Cpu, this: u32, flags: u32) {
-    pump(cpu);
-    let buffer = buffer_mut(cpu, this);
+    let samples = Samples::of(cpu);
+    let mut mixer = cpu.host.audio.mixer();
+    mixer.catch_up(samples, Instant::now());
+    let buffer = mixer.buffer(this);
     buffer.playing = true;
     buffer.looping = flags & PLAY_LOOPING != 0;
 }
@@ -345,8 +494,10 @@ fn play(cpu: &mut Cpu, this: u32, flags: u32) {
 /// The buffer's `Stop`, after the mix is up to now, so what it played until
 /// the game stopped it is heard and its position is where it stopped.
 fn stop(cpu: &mut Cpu, this: u32) {
-    pump(cpu);
-    buffer_mut(cpu, this).playing = false;
+    let samples = Samples::of(cpu);
+    let mut mixer = cpu.host.audio.mixer();
+    mixer.catch_up(samples, Instant::now());
+    mixer.buffer(this).playing = false;
 }
 
 /// The play position the game is told: a whole frame inside the buffer, as
@@ -359,7 +510,7 @@ fn reported_position(buffer: &Buffer) -> u32 {
     if at < buffer.size { at } else { 0 }
 }
 
-fn sample_at(cpu: &Cpu, buffer: &Buffer, frame: u32, channel: u32) -> f32 {
+fn sample_at(samples: Samples, buffer: &Buffer, frame: u32, channel: u32) -> f32 {
     let channel = channel.min(buffer.channels.max(1) - 1);
     let width = buffer.bits / 8;
     let at = buffer.data + (frame * buffer.channels + channel) * width;
@@ -367,22 +518,22 @@ fn sample_at(cpu: &Cpu, buffer: &Buffer, frame: u32, channel: u32) -> f32 {
         return 0.0;
     }
     if width == 1 {
-        (cpu.r8(at) as f32 - 128.0) / 128.0
+        (samples.r8(at) as f32 - 128.0) / 128.0
     } else {
-        cpu.r16(at) as i16 as f32 / 32768.0
+        samples.r16(at) as i16 as f32 / 32768.0
     }
 }
 
 /// The sound between two frames, `frame` counted in fractions (the shared rule:
 /// taking the nearest frame mirrors a low-rate sound around its own rate, as
 /// Drakan's 11025 Hz cave rumble became a whine at 11 kHz).
-fn sample_between(cpu: &Cpu, buffer: &Buffer, frame: f64, frames: f64, channel: u32) -> f32 {
-    recomp_host::sound::between(|at| sample_at(cpu, buffer, at, channel), frame, frames, buffer.looping)
+fn sample_between(samples: Samples, buffer: &Buffer, frame: f64, frames: f64, channel: u32) -> f32 {
+    recomp_host::sound::between(|at| sample_at(samples, buffer, at, channel), frame, frames, buffer.looping)
 }
 
 /// Adds one playing buffer to the mix, and moves its position on. Volume and
 /// pan are DirectSound's, as the shared rules (`recomp_host::sound`) apply them.
-fn mix_buffer(cpu: &Cpu, buffer: &mut Buffer, mix: &mut [f32], peak: &mut f32) {
+fn mix_buffer(samples: Samples, buffer: &mut Buffer, mix: &mut [f32], peak: &mut f32) {
     let gain = recomp_host::sound::amplitude(buffer.volume);
     let (left, right) = recomp_host::sound::pan_gains(buffer.pan);
     let (left_gain, right_gain) = (gain * left, gain * right);
@@ -399,7 +550,7 @@ fn mix_buffer(cpu: &Cpu, buffer: &mut Buffer, mix: &mut [f32], peak: &mut f32) {
             }
             frame -= frames;
         }
-        let (left, right) = (sample_between(cpu, buffer, frame, frames, 0), sample_between(cpu, buffer, frame, frames, 1));
+        let (left, right) = (sample_between(samples, buffer, frame, frames, 0), sample_between(samples, buffer, frame, frames, 1));
         output[0] += left * left_gain;
         output[1] += right * right_gain;
         *peak = peak.max(left.abs());
@@ -462,54 +613,74 @@ fn feed(queued: usize, frames: usize) -> (usize, usize) {
     }
 }
 
-/// Mixes what time has passed, and sends it to the device if there is one.
+impl Mixer {
+    /// Mixes what time has passed, and sends it to the device if there is one.
+    fn round(&mut self, now: Instant) {
+        let since = now.saturating_duration_since(self.last_mix);
+        let (frames, reached) = frames_due(self.last_mix, now);
+        if frames == 0 {
+            return;
+        }
+        self.last_mix = reached;
+        let mut mix = vec![0f32; frames * 2];
+        let mut peak = 0f32;
+        let mut playing = false;
+        for buffer in self.buffers.values_mut().filter(|buffer| buffer.playing && buffer.data != 0) {
+            playing = true;
+            mix_buffer(self.samples, buffer, &mut mix, &mut peak);
+        }
+        self.peak = self.peak.max(peak);
+        let mut music_peak = 0f32;
+        if let Some(mut music) = self.music.take() {
+            if mix_music(&mut music, self.music_volume, &mut mix, &mut music_peak) {
+                self.music = Some(music);
+            } else {
+                self.track_over = Some((music.track, music.last_track));
+            }
+        }
+        self.peak_music = self.peak_music.max(music_peak);
+        for sample in &mut mix {
+            *sample = sample.clamp(-1.0, 1.0);
+        }
+        if let Some(recording) = self.recording.as_mut() {
+            if let Err(error) = recording.add(&mix) {
+                println!("sound: recording stopped: {error}");
+                self.recording = None;
+            }
+        }
+        if let (Some(put), Some(queued)) = (self.put_data, self.queued) {
+            let stream = self.stream;
+            let send = |samples: &[f32]| unsafe { put(stream, samples.as_ptr() as *const c_void, (samples.len() * 4) as c_int) };
+            // Two samples of four bytes make a frame.
+            let (silence, left_out) = feed(unsafe { queued(stream) }.max(0) as usize / 8, frames);
+            if silence > 0 {
+                if playing && self.dry < MOST_LINES {
+                    self.dry += 1;
+                    crate::runlog::line(&format!("sound: the device had nothing left, {} ms after the last round", since.as_millis()));
+                }
+                send(&vec![0f32; silence * 2]);
+            }
+            if left_out < frames {
+                send(&mix[left_out * 2..]);
+            }
+        }
+    }
+}
+
+/// The game's round, at each look for messages. A CD track that has ended is followed by
+/// the next, or the game is told.
 pub fn pump(cpu: &mut Cpu) {
-    let now = Instant::now();
-    let (frames, reached) = frames_due(cpu.host.audio.last_mix, now);
-    if frames == 0 {
-        return;
-    }
-    cpu.host.audio.last_mix = reached;
-    let mut mix = vec![0f32; frames * 2];
-    let mut peak = 0f32;
-    let keys: Vec<u32> = cpu.host.audio.buffers.iter().filter(|(_, b)| b.playing && b.data != 0).map(|(k, _)| *k).collect();
-    for key in keys {
-        let mut buffer = cpu.host.audio.buffers[&key];
-        mix_buffer(cpu, &mut buffer, &mut mix, &mut peak);
-        cpu.host.audio.buffers.insert(key, buffer);
-    }
-    cpu.host.audio.peak = cpu.host.audio.peak.max(peak);
-    let mut music_peak = 0f32;
-    if let Some(mut music) = cpu.host.audio.music.take() {
-        if mix_music(&mut music, cpu.host.audio.music_volume, &mut mix, &mut music_peak) {
-            cpu.host.audio.music = Some(music);
-        } else if music.track + 1 < music.last_track {
-            let (next, last) = (music.track + 1, music.last_track);
-            start_track(cpu, next, last);
+    let samples = Samples::of(cpu);
+    let over = {
+        let mut mixer = cpu.host.audio.mixer();
+        mixer.catch_up(samples, Instant::now());
+        mixer.track_over.take()
+    };
+    if let Some((track, last_track)) = over {
+        if track + 1 < last_track {
+            start_track(cpu, track + 1, last_track);
         } else {
             cpu.host.messages.push_back((MM_MCINOTIFY, MCI_NOTIFY_SUCCESSFUL, MCI_DEVICE));
-        }
-    }
-    cpu.host.audio.peak_music = cpu.host.audio.peak_music.max(music_peak);
-    for sample in &mut mix {
-        *sample = sample.clamp(-1.0, 1.0);
-    }
-    if let Some(recording) = cpu.host.audio.recording.as_mut() {
-        if let Err(error) = recording.add(&mix) {
-            println!("sound: recording stopped: {error}");
-            cpu.host.audio.recording = None;
-        }
-    }
-    if let (Some(put), Some(queued)) = (cpu.host.audio.put_data, cpu.host.audio.queued) {
-        let stream = cpu.host.audio.stream;
-        let send = |samples: &[f32]| unsafe { put(stream, samples.as_ptr() as *const c_void, (samples.len() * 4) as c_int) };
-        // Two samples of four bytes make a frame.
-        let (silence, left_out) = feed(unsafe { queued(stream) }.max(0) as usize / 8, frames);
-        if silence > 0 {
-            send(&vec![0f32; silence * 2]);
-        }
-        if left_out < frames {
-            send(&mix[left_out * 2..]);
         }
     }
 }
@@ -555,12 +726,18 @@ fn start_track(cpu: &mut Cpu, track: u32, last_track: u32) {
         let entries = std::fs::read_dir(&folder).ok()?;
         entries.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&name)).map(|e| e.path())
     });
-    cpu.host.audio.music = file.and_then(|path| {
+    let music = file.and_then(|path| {
         let reader = OggStreamReader::new(std::fs::File::open(path).ok()?).ok()?;
         let (channels, rate) = (reader.ident_hdr.audio_channels as usize, reader.ident_hdr.audio_sample_rate as f64);
         Some(Music { reader, samples: VecDeque::new(), channels, rate, fraction: 0.0, track, last_track })
     });
-    if cpu.host.audio.music.is_none() {
+    let none = music.is_none();
+    {
+        let mut mixer = cpu.host.audio.mixer();
+        mixer.music = music;
+        mixer.track_over = None;
+    }
+    if none {
         cpu.host.messages.push_back((MM_MCINOTIFY, MCI_NOTIFY_SUCCESSFUL, MCI_DEVICE));
     }
 }
@@ -580,7 +757,10 @@ fn send_command(cpu: &mut Cpu) -> u32 {
             }
             start_track(cpu, first, last.max(first + 1));
         }
-        MCI_STOP => cpu.host.audio.music = None,
+        MCI_STOP => {
+            let mut mixer = cpu.host.audio.mixer();
+            (mixer.music, mixer.track_over) = (None, None);
+        }
         MCI_STATUS if flags & STATUS_ITEM_FLAG != 0 => {
             let item = cpu.r32(parameters + 8);
             let value = match item {
@@ -677,10 +857,10 @@ fn mixer_control_details(cpu: &mut Cpu, set: bool) -> u32 {
     let (channels, values) = (cpu.r32(details + 8).max(1), cpu.r32(details + 20));
     if set {
         let volume = cpu.r32(values).min(MIXER_MAXIMUM);
-        cpu.host.audio.music_volume = volume;
+        cpu.host.audio.mixer().music_volume = volume;
         println!("  music volume {volume}");
     } else {
-        let volume = cpu.host.audio.music_volume;
+        let volume = cpu.host.audio.mixer().music_volume;
         for channel in 0..channels {
             cpu.w32(values + channel * 4, volume);
         }
@@ -724,7 +904,7 @@ mod tests {
         let mut buffer = super::Buffer { data, size: frames * 2, channels: 1, bits: 16, frequency: 11_025.0, playing: true, looping: true, ..super::Buffer::default() };
         let mut mix = vec![0f32; 44_100 * 2];
         let mut peak = 0f32;
-        super::mix_buffer(&cpu, &mut buffer, &mut mix, &mut peak);
+        super::mix_buffer(super::Samples::of(&cpu), &mut buffer, &mut mix, &mut peak);
         let left: Vec<f32> = mix.iter().step_by(2).copied().collect();
         let below = measure::mirror_below(&left, 200.0, 11_025.0, MIX_RATE);
         assert!(below < -55.0, "the mirror tone is only {below:.1} dB below the hum");
@@ -734,7 +914,7 @@ mod tests {
         cpu.w8(data, 128);
         cpu.w8(data + 1, 192);
         let mut short = vec![0f32; 4];
-        super::mix_buffer(&cpu, &mut ramp, &mut short, &mut peak);
+        super::mix_buffer(super::Samples::of(&cpu), &mut ramp, &mut short, &mut peak);
         let half = recomp_host::sound::amplitude(-600.0);
         let expected = [0.0, 0.0, 0.25 * half * 0.1, 0.25 * half];
         for (got, want) in short.iter().zip(expected) {
@@ -778,12 +958,12 @@ mod tests {
     fn a_buffer_and_its_samples_are_freed_at_its_last_release() {
         let mut cpu = crate::cpu::test_cpu();
         let (buffer, data) = (cpu.allocate(8), cpu.allocate(100));
-        cpu.host.audio.buffers.insert(buffer, super::Buffer { data, size: 100, references: 1, ..super::Buffer::default() });
+        cpu.host.audio.mixer().buffers.insert(buffer, super::Buffer { data, size: 100, references: 1, ..super::Buffer::default() });
         assert_eq!(super::add_ref_buffer(&mut cpu, buffer), 2);
         assert_eq!(super::release_buffer(&mut cpu, buffer), 1);
         assert!(!cpu.host.quarantine.contains(&data));
         assert_eq!(super::release_buffer(&mut cpu, buffer), 0);
-        assert!(cpu.host.audio.buffers.is_empty());
+        assert!(cpu.host.audio.mixer().buffers.is_empty());
         assert!(cpu.host.quarantine.contains(&data) && cpu.host.quarantine.contains(&buffer));
         // A late Release finds nothing and frees nothing twice.
         assert_eq!(super::release_buffer(&mut cpu, buffer), 0);
@@ -817,12 +997,12 @@ mod tests {
         let mut cpu = crate::cpu::test_cpu();
         let (buffer, data) = (cpu.allocate(8), cpu.allocate(88_200));
         let made = super::Buffer { data, size: 88_200, channels: 2, bits: 16, frequency: 22_050.0, references: 1, ..super::Buffer::default() };
-        cpu.host.audio.buffers.insert(buffer, made);
+        cpu.host.audio.mixer().buffers.insert(buffer, made);
         // The game was busy for a second (the title loading) before it plays.
-        cpu.host.audio.last_mix = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        cpu.host.audio.mixer().last_mix = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
         super::play(&mut cpu, buffer, super::PLAY_LOOPING);
         super::pump(&mut cpu);
-        let position = cpu.host.audio.buffers[&buffer].position;
+        let position = super::buffer_now(&cpu, buffer).position;
         // 88,200 bytes are a second of this sound. The quarter second a stall
         // is mixed for, put on the new buffer, was 22,050 bytes: the title
         // music's burst and silence.
@@ -834,13 +1014,64 @@ mod tests {
         let mut cpu = crate::cpu::test_cpu();
         let (buffer, data) = (cpu.allocate(8), cpu.allocate(88_200));
         let made = super::Buffer { data, size: 88_200, channels: 2, bits: 16, frequency: 22_050.0, playing: true, looping: true, references: 1, ..super::Buffer::default() };
-        cpu.host.audio.buffers.insert(buffer, made);
-        cpu.host.audio.last_mix = Instant::now().checked_sub(Duration::from_millis(100)).unwrap();
+        cpu.host.audio.mixer().buffers.insert(buffer, made);
+        cpu.host.audio.mixer().last_mix = Instant::now().checked_sub(Duration::from_millis(100)).unwrap();
         super::stop(&mut cpu, buffer);
-        let position = cpu.host.audio.buffers[&buffer].position;
+        let position = super::buffer_now(&cpu, buffer).position;
         // The hundred milliseconds before the stop are 8,820 bytes.
-        assert!(!cpu.host.audio.buffers[&buffer].playing);
+        assert!(!super::buffer_now(&cpu, buffer).playing);
         assert!(position > 8_000.0 && position < 10_000.0, "{position}");
+    }
+
+    /// A mixer with one second of sound that plays in a loop, and its buffer's address.
+    fn playing_mixer(cpu: &mut crate::cpu::Cpu) -> u32 {
+        let (buffer, data) = (cpu.allocate(8), cpu.allocate(88_200));
+        let made = super::Buffer { data, size: 88_200, channels: 2, bits: 16, frequency: 22_050.0, playing: true, looping: true, references: 1, ..super::Buffer::default() };
+        let samples = super::Samples::of(cpu);
+        let mut mixer = cpu.host.audio.mixer();
+        mixer.samples = samples;
+        mixer.buffers.insert(buffer, made);
+        buffer
+    }
+
+    #[test]
+    fn sound_plays_on_by_itself_while_the_game_stands_still() {
+        // GitHub dwn-rust #2: each pause of the game silenced everything.
+        let mut cpu = crate::cpu::test_cpu();
+        let buffer = playing_mixer(&mut cpu);
+        let start = Instant::now();
+        {
+            let mut mixer = cpu.host.audio.mixer();
+            (mixer.last_mix, mixer.game_seen) = (start, start);
+            for round in 1..=60 {
+                mixer.round_alone(start + round * super::ROUND);
+            }
+        }
+        // 300 ms of 88,200 bytes a second.
+        let position = super::buffer_now(&cpu, buffer).position;
+        assert!((position - 26_460.0).abs() < 16.0, "{position}");
+    }
+
+    #[test]
+    fn a_long_pause_of_the_game_is_silent_and_the_sound_goes_on_where_it_was() {
+        // A stream's buffer would repeat itself: the game writes about a second ahead.
+        let mut cpu = crate::cpu::test_cpu();
+        let buffer = playing_mixer(&mut cpu);
+        let start = Instant::now();
+        let end = start + Duration::from_secs(3);
+        {
+            let mut mixer = cpu.host.audio.mixer();
+            (mixer.last_mix, mixer.game_seen) = (start, start);
+            for round in 1..=600 {
+                mixer.round_alone(start + round * super::ROUND);
+            }
+        }
+        let held = super::buffer_now(&cpu, buffer).position;
+        assert!((held - 44_100.0).abs() < 500.0, "{held}: not the first half second");
+        let samples = super::Samples::of(&cpu);
+        cpu.host.audio.mixer().catch_up(samples, end + Duration::from_millis(10));
+        let position = super::buffer_now(&cpu, buffer).position;
+        assert!((position - held - 882.0).abs() < 16.0, "{position} after {held}: the pause was made up for");
     }
 
     #[test]

@@ -61,7 +61,7 @@ The port needs *Discworld Noir* for Windows (Perfect Entertainment, 1999) with i
 | 1.0, release without SafeDisc (French) | `tin3_dxd.exe` and `cw3220.dll` | `ae0bcdd0` and `c5b10d9b` | Its own three discs or an installed copy: nothing to add |
 | 1.0, with a CD patch | `tin3_dxd.exe` and `cw3220.dll` | `f5a56e81`, `0c16d1aa` or `99af232a`, and `c5b10d9b` | An installed copy whose program was changed to run without the CD. The port uses the program without that change; your file stays as it is |
 
-The program on the 1999 discs is a SafeDisc loader. The port doesn't take it and says so, naming the *Add DRM-free program files* row. One program serves every language (English, French, German, Italian, Spanish), with the language files of your copy. The game starts in the language your copy has; with several, choose one in the game's Options, *Sound/Subtitles* menu.
+The program on the 1999 discs is a SafeDisc loader. The port doesn't take it and says so, naming the *Add DRM-free program files* row. One program serves every language, with the language files of your copy: English, French, German, Italian and Spanish are tested. The game's program also knows Hebrew, Hungarian, Japanese and US English, and the port takes a copy in one of these the same way, but we know of no such release. The game starts in the language your copy has; with several, choose one in the game's Options, *Sound/Subtitles* menu.
 
 To see your file's value, open a terminal in the folder and run `sha256sum tin3_dxd.exe` (Linux), `Get-FileHash tin3_dxd.exe` (Windows PowerShell) or `certutil -hashfile tin3_dxd.exe SHA256` (Windows Command Prompt).
 

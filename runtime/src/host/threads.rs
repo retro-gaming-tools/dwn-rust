@@ -308,15 +308,14 @@ fn take_turns(mut guard: MutexGuard<'static, Option<Scheduler>>, me: u32) -> (Mu
         match scheduler.next(me) {
             Some(next) if next == me => return (guard, true),
             Some(next) => {
-                // The OpenGL context goes with the turn (video.rs).
-                super::video::gl_release();
                 scheduler.current = next;
                 scheduler.handoffs += 1;
                 TURN.notify_all();
                 while guard.as_ref().unwrap().current != me {
                     guard = TURN.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
+                    // The thread that has the turn may want to draw (video.rs).
+                    super::video::gl_give();
                 }
-                super::video::gl_acquire();
             }
             None => match scheduler.earliest_deadline() {
                 Some(deadline) => {
@@ -367,6 +366,11 @@ fn wait_for(handles: Vec<u32>, all: bool, milliseconds: u32) -> u32 {
         }
         None => WAIT_TIMEOUT,
     }
+}
+
+/// Wakes the threads that wait for their turn, for the one that has the OpenGL context.
+pub fn wake_waiting() {
+    TURN.notify_all();
 }
 
 /// Lets every other thread that can go on run until it blocks. Cheap when
@@ -494,7 +498,6 @@ fn create_thread(cpu: &mut Cpu) -> u32 {
             guard = TURN.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         drop(guard);
-        super::video::gl_acquire();
         // An error on any thread ends the game, as one on the first does
         // (the panic hook has logged and shown it). Otherwise this thread
         // died with the turn and every other thread waited for it for ever.

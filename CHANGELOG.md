@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.71-beta (2026-12-26)
+
+- The sound no longer cuts out for a moment between lines of dialogue (issue #2). This happened on Windows with an NVIDIA card: each new line stopped the whole game briefly, and with it music and background sounds.
+- The sound plays on when the game is busy for a moment, as in the original. Only longer loading, such as a new scene or a saved game, is silent.
+- The port takes the game in every language its program knows: besides English, French, German, Italian and Spanish also Hebrew, Hungarian, Japanese and US English, should such a copy exist. We know of none, so only a made-up Hungarian copy could be tried.
+- `discworld-noir-rust.log` says which sound driver is used and when the game stood still, which helps when you report a problem with the sound.
+
+Thanks to willow3100 for the report, the log and the two videos.
+
 ## 0.7-beta (2026-12-25)
 
 - The French version works, with French texts, speech and pictures: put the images of its three discs in one folder.

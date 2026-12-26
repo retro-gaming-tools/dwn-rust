@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "discworld-noir-rust"
-version = "0.7.0-beta"
+version = "0.71.0-beta"
 dependencies = [
  "recomp-runtime",
 ]

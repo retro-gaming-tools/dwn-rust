@@ -12,7 +12,9 @@
 //! mod asks are answered, since there's no window to click), `sound-record:NAME`
 //! (the mix from now on, to NAME.wav), `disk-full:BYTES` (the disk takes only that many
 //! more bytes from the game, decimal), `close` (the window's cross), `ends:SECONDS` (the
-//! last step: the game has to end by itself within that time) and `quit`.
+//! last step: the game has to end by itself within that time), `busy:MILLISECONDS` (the
+//! game's thread stands still that long, as with a slow driver or disk; the sound must
+//! go on) and `quit`.
 //! With a display, as under `RECOMP_DISPLAY=1`, `stats` shows or hides the
 //! frame counter, and `window:NAME` saves what the window shows, with the
 //! counter or a mod's question over the picture, where `shot` saves the
@@ -213,6 +215,7 @@ pub fn advance(cpu: &mut Cpu) {
                 let seconds: f64 = value.parse().unwrap_or(0.0);
                 cpu.host.script.next_step = Instant::now() + Duration::from_secs_f64(seconds);
             }
+            "busy" => std::thread::sleep(Duration::from_millis(value.parse().unwrap_or(0))),
             "shot" => match ddraw::current_frame(cpu) {
                 Some((width, height, pixels)) => {
                     let path = format!("{}/{value}.png", cpu.host.script.output);
@@ -379,9 +382,8 @@ pub fn advance(cpu: &mut Cpu) {
             // Presses one of the port's hotkeys, by its name in `host/hotkeys.rs`.
             "hotkey" => crate::host::video::script_hotkey(cpu, value),
             "audio" => {
-                println!("sound peak {:.3}, music peak {:.3}", cpu.host.audio.peak, cpu.host.audio.peak_music);
-                cpu.host.audio.peak = 0.0;
-                cpu.host.audio.peak_music = 0.0;
+                let (sound, music) = cpu.host.audio.take_peaks();
+                println!("sound peak {sound:.3}, music peak {music:.3}");
             }
             // `sound-record:NAME`: records the mix (sounds and music) to NAME.wav in
             // the output folder, for `tools/sound-bands.py`.

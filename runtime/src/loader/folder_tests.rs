@@ -51,6 +51,16 @@ fn a_copy_stays_in_use_where_it_is() {
 }
 
 #[test]
+fn a_disc_in_a_language_no_release_is_known_in_gets_a_folder_too() {
+    // Hungarian, one of the names in the game's program: until 0.71-beta the port didn't know
+    // it, and started the English copy that was there.
+    let beside = Path::new("/beside");
+    let wanted = crate::host::noir::codes_among(&["cd1/magyar.txt".to_string()]);
+    let english = |folder: &Path| (folder == beside.join(own_folder_name())).then(|| vec!["EN"]);
+    assert_eq!(game_copy(beside, &wanted, english), (beside.join(format!("{}-hu", own_folder_name())), false));
+}
+
+#[test]
 fn a_disc_in_another_language_gets_a_folder_of_its_own() {
     let beside = Path::new("beside");
     let (own, french) = (beside.join(own_folder_name()), beside.join(format!("{}-fr", own_folder_name())));

@@ -398,7 +398,23 @@ pub fn find_comdlg(name: &str) -> Option<GuestFn> {
 }
 
 /// The game's text files, one per language, and the short name the launcher shows for each.
-const TEXTS: &[(&str, &str)] = &[("english.txt", "EN"), ("german.txt", "DE"), ("french.txt", "FR"), ("italian.txt", "IT"), ("spanish.txt", "ES")];
+/// These are all the languages its program knows (the names at 0x47ce6c; it adds `.txt`,
+/// `.idx`, `.smp` and `.scn`), so no copy can have another. No release in the last four is
+/// known.
+const TEXTS: &[(&str, &str)] = &[
+    ("english.txt", "EN"),
+    ("german.txt", "DE"),
+    ("french.txt", "FR"),
+    ("italian.txt", "IT"),
+    ("spanish.txt", "ES"),
+    ("hebrew.txt", "HE"),
+    ("magyar.txt", "HU"),
+    ("japanese.txt", "JA"),
+    ("us.txt", "US"),
+];
+
+/// How many languages the launcher's line has room for.
+const MOST_NAMED: usize = 5;
 
 /// The folder of disc 1's files, which an installed copy and the disc both have.
 const FIRST_DISC: &str = "cd1";
@@ -430,7 +446,11 @@ pub(crate) fn codes_in(folder: &std::path::Path) -> Vec<&'static str> {
 /// The languages among these file names, such as ` (EN, DE)`, or "" for none.
 fn languages(files: &[String]) -> String {
     let found = language_codes(files);
-    if found.is_empty() { String::new() } else { format!(" ({})", found.join(", ")) }
+    match found.len() {
+        0 => String::new(),
+        count if count > MOST_NAMED => format!(" ({}, +{})", found[..MOST_NAMED - 1].join(", "), count + 1 - MOST_NAMED),
+        _ => format!(" ({})", found.join(", ")),
+    }
 }
 
 /// The names of the files in a game folder's `cd1`, where each language's texts are.
@@ -478,8 +498,22 @@ mod tests {
         assert_eq!(super::languages(&files(&["lewton.h"])), "");
         // The longest line fits the launcher's 36 characters.
         let all = super::languages(&super::TEXTS.iter().map(|(file, _)| file.to_string()).collect::<Vec<_>>());
+        assert_eq!(all, " (EN, DE, FR, IT, +5)");
         assert!(format!("Found: 1.0{all}").len() <= 36);
+        let five = super::languages(&super::TEXTS[..5].iter().map(|(file, _)| file.to_string()).collect::<Vec<_>>());
+        assert_eq!(five, " (EN, DE, FR, IT, ES)");
         assert_eq!(super::languages_in(std::path::Path::new("/no such folder")), "");
+    }
+
+    #[test]
+    fn every_language_of_the_games_program_is_known() {
+        // As the program names them.
+        for (name, short) in [("English", "EN"), ("French", "FR"), ("German", "DE"), ("Italian", "IT"), ("Spanish", "ES"), ("Hebrew", "HE"), ("Magyar", "HU"), ("Japanese", "JA"), ("US", "US")] {
+            let files = vec!["lewton.h".to_string(), format!("{}.TXT", name.to_uppercase())];
+            assert_eq!(super::language_codes(&files), [short], "{name}");
+            assert_eq!(super::codes_among(&[format!("cd1/{}.txt", name.to_lowercase())]), [short], "{name}");
+            assert_eq!(super::start_language("English", &files).to_lowercase(), name.to_lowercase());
+        }
     }
 
     #[test]

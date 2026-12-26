@@ -197,6 +197,7 @@ impl GlScreen {
             return None;
         }
         GL_CONTEXT.store(context, std::sync::atomic::Ordering::Relaxed);
+        GL_HELD.store(true, std::sync::atomic::Ordering::Release);
         GL_WINDOW.store(window, std::sync::atomic::Ordering::Relaxed);
         let _ = MAKE_CURRENT.set(symbol(library, "SDL_GL_MakeCurrent"));
         let _ = GET_ERROR.set(symbol(library, "SDL_GetError"));
@@ -287,10 +288,15 @@ impl GlScreen {
 
 type Pointer = *mut c_void;
 
-/// The window's OpenGL context, which follows the game's threads: a context
-/// is current on one thread at a time, and the guest thread that has the turn
-/// (host/threads.rs) is the one that may draw. Dungeon Keeper 2 plays its
-/// movies on a thread of their own.
+/// The window's OpenGL context. It is current on one thread at a time, and only the
+/// thread that has the turn (threads.rs, tinsel.rs) draws. It stays with the thread that
+/// drew last: one that wants to draw asks for it (`gl_acquire`), and the thread that has
+/// it gives it up where it waits for its turn (`gl_give`). Until 2026-12-25 it went along
+/// at every change of the turn, which is dozens of times a tick with Tinsel's processes,
+/// each time with a wait for the graphics card (`glFinish`), and each new process took it
+/// on a new thread. On an NVIDIA card under Windows that first time took about 12 ms, so
+/// each line of dialogue, which starts several processes, stopped the game for 60 to
+/// 220 ms, and the hand-overs took 82% of all time (measured; GitHub dwn-rust #2).
 static GL_CONTEXT: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 static GL_WINDOW: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 static MAKE_CURRENT: std::sync::OnceLock<unsafe extern "C" fn(Pointer, Pointer) -> bool> = std::sync::OnceLock::new();
@@ -303,9 +309,17 @@ thread_local! {
     static HAS_GL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-/// Whether this host thread has the context, by its own bookkeeping.
-pub fn gl_here() -> bool {
-    HAS_GL.with(|has| has.get())
+/// Whether the context is current on some thread.
+static GL_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the thread that has the turn waits for the context.
+static GL_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Gives the context to a thread that asked for it. For a thread that waits for its turn,
+/// each time it wakes.
+pub fn gl_give() {
+    if GL_WANTED.load(std::sync::atomic::Ordering::Acquire) {
+        gl_release();
+    }
 }
 
 /// Marks a new host thread as not having the context yet.
@@ -313,8 +327,8 @@ pub fn gl_not_here() {
     HAS_GL.with(|has| has.set(false));
 }
 
-/// Gives up the context, before this thread hands the turn on. Everything
-/// drawn so far has to be done before another thread takes the context.
+/// Gives up the context, if this thread has it: for another that wants it, or because
+/// this thread ends. Everything drawn so far has to be done before another takes it.
 pub fn gl_release() {
     let context = GL_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
     if context.is_null() || !HAS_GL.with(|has| has.get()) {
@@ -329,20 +343,36 @@ pub fn gl_release() {
         }
     }
     HAS_GL.with(|has| has.set(false));
+    GL_HELD.store(false, std::sync::atomic::Ordering::Release);
 }
 
-/// Takes the context, when this thread has the turn again.
+/// Takes the context before drawing, on the thread that has the turn. The thread that has
+/// it waits for its turn, and is woken until it has let go.
 pub fn gl_acquire() {
     let context = GL_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
     if context.is_null() || HAS_GL.with(|has| has.get()) {
         return;
     }
+    const PATIENCE: Duration = Duration::from_secs(2);
+    let started = Instant::now();
+    while GL_HELD.load(std::sync::atomic::Ordering::Acquire) {
+        if started.elapsed() > PATIENCE {
+            gl_problem("request");
+            break;
+        }
+        GL_WANTED.store(true, std::sync::atomic::Ordering::Release);
+        super::threads::wake_waiting();
+        super::tinsel::wake_waiting();
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    GL_WANTED.store(false, std::sync::atomic::Ordering::Release);
     if let Some(make_current) = MAKE_CURRENT.get() {
         if !unsafe { make_current(GL_WINDOW.load(std::sync::atomic::Ordering::Relaxed), context) } {
             gl_problem("move");
         }
     }
     HAS_GL.with(|has| has.set(true));
+    GL_HELD.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Says once that moving the context between threads failed.
@@ -632,6 +662,7 @@ impl Video {
     /// Turns waiting for the display's refresh on or off while the game runs.
     /// Returns whether it's on now: a driver can refuse either.
     fn set_vsync(&mut self, wanted: bool) -> bool {
+        gl_acquire();
         let done = unsafe {
             match self.gl {
                 Some(_) => (self.set_swap_interval)(wanted as c_int),
@@ -646,6 +677,7 @@ impl Video {
 
     /// OpenGL, when the window is drawn with it.
     pub fn gl(&self) -> Option<&'static Gl> {
+        gl_acquire();
         self.gl.as_ref().map(|screen| screen.gl)
     }
 
@@ -785,6 +817,7 @@ impl Video {
     }
 
     fn draw_gl(&mut self, picture: Picture, overlay: bool) {
+        gl_acquire();
         let Some(screen) = self.gl.as_mut() else { return };
         let gl = screen.gl;
         screen.overlay_shown = overlay;
@@ -877,6 +910,7 @@ impl Video {
     /// window's own renderer draws the overlay then, a unit a pixel of the
     /// game's 640x480 picture) or if SDL won't make it.
     fn hud_for_gl(&mut self) -> Option<(Pointer, f32)> {
+        gl_acquire();
         let screen = self.gl.as_ref()?;
         let (mut width, mut height) = (0, 0);
         unsafe { (screen.size_in_pixels)(self.window, &mut width, &mut height) };
@@ -1614,6 +1648,48 @@ pub fn pump(cpu: &mut Cpu) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_context_moves_only_when_another_thread_wants_to_draw() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        static MOVES: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn count(_window: Pointer, _context: Pointer) -> bool {
+            MOVES.fetch_add(1, SeqCst);
+            true
+        }
+        let _ = MAKE_CURRENT.set(count);
+        GL_CONTEXT.store(8 as Pointer, SeqCst);
+        GL_HELD.store(true, SeqCst);
+        // This thread has it, as the game's first does, and goes on having it at each wake.
+        gl_give();
+        gl_give();
+        assert_eq!(MOVES.load(SeqCst), 0, "nobody asked");
+        let drawn = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let other = std::thread::spawn({
+            let drawn = drawn.clone();
+            move || {
+                gl_not_here();
+                gl_acquire();
+                drawn.store(HAS_GL.with(|has| has.get()), SeqCst);
+                // It ends, so it gives the context up.
+                gl_release();
+            }
+        });
+        let started = Instant::now();
+        while !drawn.load(SeqCst) && started.elapsed() < Duration::from_secs(1) {
+            gl_give();
+            std::thread::yield_now();
+        }
+        other.join().unwrap();
+        let taken = drawn.load(SeqCst);
+        gl_acquire();
+        // Out, in, out, in.
+        let moves = MOVES.load(SeqCst);
+        GL_CONTEXT.store(std::ptr::null_mut(), SeqCst);
+        GL_HELD.store(false, SeqCst);
+        assert!(taken, "the other thread never got it");
+        assert_eq!(moves, 4);
+    }
 
     #[test]
     fn a_pointer_set_past_an_edge_stays_at_that_edge() {
